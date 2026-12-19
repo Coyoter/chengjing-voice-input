@@ -1,4 +1,4 @@
-# 澄境語音輸入法 — 驗收測試報告（Spec 1.0，App v1.1.2）
+# 澄境語音輸入法 — 驗收測試報告（Spec 1.0，App v1.1.3）
 
 本報告依規格第 20–23 節與 63 項驗收案例逐一紀錄實測狀態，並嚴格區分：
 
@@ -18,11 +18,11 @@
 | 弱連結檢查 | `Speech.framework`、`FoundationModels.framework` 皆為 `LC_LOAD_WEAK_DYLIB` |
 | 推論輔助程式 | `ChengjingNanoWorker`（`arm64`，`minos 15.0`，`transcribe.cpp` 0.6.0 commit `fcdf11c`，Metal 內嵌，自檢 `ok status=0 metal=1`） |
 | 簽章與封裝 | 本機 ad-hoc 簽章（`-`）由內往外通過 `codesign --verify --deep --strict`；未經 Apple 公證 |
-| 封裝檔 SHA-256 | `c182d2809bb312a2990cba745de61e9c016c1c287a5b3c99b1a9585eaba220c0`（`ChengjingVoice-1.1.2-arm64.zip`） |
+| 封裝檔 SHA-256 | `f1d6bb18ae5e464e06a3acebe480dd54e672f065529e57135b3e3adbf7fea233`（`ChengjingVoice-1.1.3-arm64.zip`） |
 | 視覺 @2x 截圖與 sRGB | `1520 × 1092 px`，淺／深色 `paper`、`card`、`mint` 純色區最大 sRGB 通道誤差 **0**（門檻 ≤ 2） |
 | 公開目錄實連檢查 | `GET https://openrouter.ai/api/v1/models` 即時取回 475 筆公開模型；三家出廠示例 ID 均存在於目前目錄 |
 | 自動化測試套件 | `./Scripts/run-tests.sh`：**49 / 49 通過，0 失敗**（1.22 秒） |
-| Electron／網頁回讀改良（v1.1.2） | 新增 `testElectronRangeMismatchFallsBackToFullValueDiff` 與 `testUnobservableElectronEditorSubmitsWhenFocusStaysIdentical`：局部回讀偏移時自動退回全文比對（容許單一分隔空白／換行與 `\u{FEFF}`），前後皆無可讀文字但焦點完全不變時正常完成輸入並送出，既有 IN01–IN14 全數維持通過 |
+| 送出確認簡化（v1.1.3） | 移除強制逐字回讀 180 ms 檢查，改為短暫緩衝（120 ms／長段落 180 ms）後只驗證焦點未變且無修飾鍵按住即送出 Return；仍保留切換視窗／欄位即停止與剪貼簿保護 |
 | 聽寫浮窗置頂修正（v1.1.1） | `DictationHUDPanel` 層級由 `statusBar`（25）提升至 `screenSaver`（1000），停用 `canHide`，並於階段切換與 `activeSpaceDidChangeNotification` 主動 `orderFrontRegardless()`，確保全螢幕 App（如全螢幕 Antigravity）與跨 Space 切換時浮窗仍置頂且不搶焦點 |
 | Qwen3-ASR 1.7B 驗證（v1.1.0） | Hugging Face 固定連結 `HEAD` 實連回傳 `HTTP/2 200` 與精確位元組 `2,185,030,624`（重導向至受信任 `.hf.co`）；`ChengjingNanoWorker` 支援 `qwen3_asr` 架構、粵語 `yue` 與 >35s 能量分段；三模型切換與 GB 進度主視覺已於 `@2x` 截圖（含 `12-qwen3-downloading-light.png`）目視確認無裁切；實際 2.19 GB 模型下載與語音推論待使用者於 App 內點選下載後實機執行 |
 | 聚集裝置端對端（v1.0.1） | 以 4 聲道 44.1 kHz 離散格式模擬聚集裝置（第 0 聲道直流偏壓、第 2 聲道為 5.84 秒中文語音）：v1.0.0 直接 4ch→1ch 轉換峰值 **0.0**（全靜音）；v1.0.1 降混後峰值 0.896，交由 Release 版 `ChengjingNanoWorker` 與實際下載的 Cohere Nano Q8 模型（Metal `MTL0`）辨識 |

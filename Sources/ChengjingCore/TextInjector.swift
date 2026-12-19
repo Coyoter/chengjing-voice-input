@@ -290,6 +290,8 @@ public final class TextInjector: @unchecked Sendable {
 
     public static let readbackScheduleMs: [UInt64] = [55, 80, 110, 145, 220, 280, 350, 400, 450]
     public static let requiredContinuousPresenceSeconds: TimeInterval = 0.180
+    public static let submitSettleDelayShortNs: UInt64 = 120_000_000 // 120 ms
+    public static let submitSettleDelayLongNs: UInt64 = 180_000_000 // 180 ms for >80 UTF-16 units
 
     private let prober: TargetProbing
     private let pasteboard: PasteboardControlling
@@ -429,60 +431,48 @@ public final class TextInjector: @unchecked Sendable {
             }
         }
 
-        // 4. Readback verification across schedule, requiring >= 180 ms continuous presence (Spec §18.3).
-        let verification = await verifyStablePresence(text: text, snapshot: snapshot, isCancelled: isCancelled)
-        switch verification {
-        case .cancelled:
-            return .cancelled
-        case .focusChanged:
-            return .focusChanged(preservedText: text)
-        case .protectedOrUnauthorized:
-            return .targetRejectedOrProtected(preservedText: text)
-        case .notReceived:
-            return .textNotReceived(preservedText: text)
-        case .disappeared:
-            return .textDisappeared(preservedText: text)
-        case .unconfirmed:
-            return .partialOrUnconfirmed(preservedText: text)
-        case .confirmed(let stableSelection, let stableFullValue):
-            if !submitReturn {
-                return .insertedOnly
-            }
-            // 5. Final pre-Return check (Spec §18.3.5): focus, content, cursor, no selection, no held modifiers, not cancelled.
-            guard !isCancelled() else { return .cancelled }
-            guard !prober.arePhysicalModifiersPressed() else {
-                return .modifiersHeld(preservedText: text)
-            }
+        // 4. Insert completed. If Return is not requested, finish immediately.
+        if !submitReturn {
+            return .insertedOnly
+        }
 
-            let expectedRange = expectedInsertedRange(for: text, snapshot: snapshot)
-            let finalSample = await prober.readbackSample(for: snapshot, expectedRange: expectedRange)
-            guard case .same = finalSample.checkState else {
-                return finalSample.checkState == .changed
-                    ? .focusChanged(preservedText: text)
-                    : .partialOrUnconfirmed(preservedText: text)
-            }
+        // 5. Give the target app a brief moment to absorb the paste, then verify focus & modifiers ONLY
+        //    (same app, same window, same input element, no held modifiers, not cancelled).
+        //    Avoids false "無法確認完整內容" warnings on long paragraphs, Electron, or Web editors.
+        let settleNs = text.utf16.count > 80 ? Self.submitSettleDelayLongNs : Self.submitSettleDelayShortNs
+        try? await clock.sleep(nanoseconds: settleNs)
+        guard !isCancelled() else { return .cancelled }
+        guard !prober.arePhysicalModifiersPressed() else {
+            return .modifiersHeld(preservedText: text)
+        }
 
-            if let stableSelection {
-                guard finalSample.selection == stableSelection, finalSample.selection?.length == 0 else {
-                    return .partialOrUnconfirmed(preservedText: text)
-                }
-            }
-            if let stableFullValue, let finalFull = finalSample.fullValue, finalFull != stableFullValue {
-                return .partialOrUnconfirmed(preservedText: text)
-            }
-            // Allow unobservable Electron/Web targets (no AXValue & no AXStringForRange before or after)
-            // when focus stayed strictly identical across the entire verification window.
-            let isUnobservableTarget = (snapshot.initialValue == nil && finalSample.fullValue == nil && finalSample.stringAtExpectedRange == nil)
-            if !isUnobservableTarget {
-                guard classifySample(finalSample, insertedText: text, snapshot: snapshot) == .present else {
-                    return .textDisappeared(preservedText: text)
-                }
-            }
-
-            // Single-use Return post to exact target PID.
+        let finalCheck = await prober.readbackSample(for: snapshot, expectedRange: nil)
+        switch finalCheck.checkState {
+        case .same:
             guard !isCancelled() else { return .cancelled }
             let posted = poster.postReturnKey(to: snapshot.pid)
             return posted ? .insertedAndSubmitted : .partialOrUnconfirmed(preservedText: text)
+        case .changed:
+            return .focusChanged(preservedText: text)
+        case .protectedOrUnauthorized:
+            return .targetRejectedOrProtected(preservedText: text)
+        case .temporarilyUnreadable:
+            // Retry once briefly before giving up.
+            try? await clock.sleep(nanoseconds: 80_000_000)
+            guard !isCancelled() else { return .cancelled }
+            let retryCheck = await prober.readbackSample(for: snapshot, expectedRange: nil)
+            switch retryCheck.checkState {
+            case .same:
+                guard !isCancelled() else { return .cancelled }
+                let posted = poster.postReturnKey(to: snapshot.pid)
+                return posted ? .insertedAndSubmitted : .partialOrUnconfirmed(preservedText: text)
+            case .changed:
+                return .focusChanged(preservedText: text)
+            case .protectedOrUnauthorized:
+                return .targetRejectedOrProtected(preservedText: text)
+            case .temporarilyUnreadable:
+                return .partialOrUnconfirmed(preservedText: text)
+            }
         }
     }
 

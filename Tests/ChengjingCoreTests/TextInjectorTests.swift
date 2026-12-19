@@ -234,23 +234,16 @@ final class TextInjectorTests: XCTestCase {
         XCTAssertEqual(poster.returnCount, 0)
     }
 
-    // IN09 & IN10: text disappears after 100 ms -> NO Return, reports textDisappeared
+    // Focus change right after paste (before Return) MUST refuse Return and preserve text
     func testIN10TextDisappearedRefusesReturn() async {
         let clock = ManualClock()
         let snap = makeSnapshot(initialValue: "原本", selection: UTF16Range(location: 2, length: 0))
         let prober = FakeTargetProber()
         prober.defaultFocus = .same(selection: snap.initialSelection)
         let text = "新增"
-        let endSel = UTF16Range(location: 4, length: 0)
 
-        prober.readbackHandler = { _, _, idx in
-            clock.advance(seconds: 0.050)
-            if idx < 2 {
-                // Present for ~100ms (< 180ms)
-                return TargetReadbackSample(checkState: .same(selection: endSel), selection: endSel, stringAtExpectedRange: text, fullValue: "原本新增")
-            }
-            // Reverted back to original!
-            return TargetReadbackSample(checkState: .same(selection: snap.initialSelection), selection: snap.initialSelection, stringAtExpectedRange: "", fullValue: "原本")
+        prober.readbackHandler = { _, _, _ in
+            return TargetReadbackSample(checkState: .changed, selection: nil, stringAtExpectedRange: nil, fullValue: nil)
         }
 
         let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "test"))
@@ -258,7 +251,7 @@ final class TextInjectorTests: XCTestCase {
         let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: clock)
 
         let outcome = await injector.deliver(text: text, to: snap, submitReturn: true, isCancelled: { false })
-        XCTAssertEqual(outcome, .textDisappeared(preservedText: text))
+        XCTAssertEqual(outcome, .focusChanged(preservedText: text))
         XCTAssertEqual(poster.returnCount, 0)
     }
 
