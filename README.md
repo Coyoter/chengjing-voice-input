@@ -46,7 +46,7 @@
 需要 macOS（Apple Silicon）、Swift 6+ 工具鏈（Xcode 或相容 Command Line Tools）、CMake 3.16+ 與 Git：
 
 ```bash
-# 1. 執行全部自動化單元測試（49 項測試涵蓋手勢、校對防護、OpenRouter、模型驗證、寫入回讀與協調器）
+# 1. 執行全部自動化單元測試（50 項測試涵蓋手勢、校對防護、OpenRouter、模型驗證、寫入回讀與協調器）
 ./Scripts/run-tests.sh
 
 # 2. 完整建置 Release：編譯 ChengjingNanoWorker、產生 AppIcon.icns、組裝 .app、檢查 Mach-O 與弱連結、簽章並打包 ZIP + SHA-256

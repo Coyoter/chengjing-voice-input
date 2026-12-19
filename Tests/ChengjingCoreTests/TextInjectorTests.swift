@@ -261,12 +261,14 @@ final class TextInjectorTests: XCTestCase {
         let longText = String(repeating: "測試文字", count: 15) // 60 UTF-16 -> 3 batches
         let snap = makeSnapshot(initialValue: "", selection: UTF16Range(location: 0, length: 0))
         let prober = FakeTargetProber()
-        // Pre-insert check (.same), batch 0 (.same), batch 1 (.changed!)
+        // Pre-insert check (.same), batch 0 (.same), batch 1 reads readbackSample -> .changed!
         prober.focusSequence = [
             .same(selection: snap.initialSelection),
-            .same(selection: snap.initialSelection),
-            .changed
+            .same(selection: snap.initialSelection)
         ]
+        prober.readbackHandler = { _, _, _ in
+            TargetReadbackSample(checkState: .changed, selection: nil, stringAtExpectedRange: nil, fullValue: nil)
+        }
 
         let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "composite"))
         let poster = FakeEventPoster()
@@ -276,6 +278,29 @@ final class TextInjectorTests: XCTestCase {
         XCTAssertEqual(outcome, .partialOrUnconfirmed(preservedText: longText))
         XCTAssertEqual(poster.unicodeBatches.count, 1, "Must stop immediately when focus changes after first batch")
         XCTAssertEqual(poster.returnCount, 0)
+    }
+
+    func testLongDirectTypingWithAsyncCursorLagCompletesAllBatches() async {
+        let clock = ManualClock()
+        let longText = String(repeating: "這是一段很長的語音輸入測試文字，", count: 5) // 85 UTF-16 -> 5 batches
+        let snap = makeSnapshot(initialValue: "", selection: UTF16Range(location: 0, length: 0))
+        let prober = FakeTargetProber()
+        prober.defaultFocus = .same(selection: snap.initialSelection)
+        // Simulate Electron returning lagging/drifting cursor positions while staying on the SAME element.
+        prober.readbackHandler = { _, _, idx in
+            let laggingSel = UTF16Range(location: idx * 7, length: 0)
+            return TargetReadbackSample(checkState: .same(selection: laggingSel), selection: laggingSel, stringAtExpectedRange: nil, fullValue: nil)
+        }
+
+        let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "composite"))
+        let poster = FakeEventPoster()
+        let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: clock)
+
+        let outcome = await injector.deliver(text: longText, to: snap, submitReturn: true, isCancelled: { false })
+        XCTAssertEqual(outcome, .insertedAndSubmitted)
+        let reconstructed = poster.unicodeBatches.map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
+        XCTAssertEqual(reconstructed, longText)
+        XCTAssertEqual(poster.returnCount, 1)
     }
 
     // IN13: Web/Electron without range -> verifies exact single contiguous diff; suffix-only rejected

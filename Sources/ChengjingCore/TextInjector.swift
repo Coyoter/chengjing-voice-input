@@ -511,20 +511,19 @@ public final class TextInjector: @unchecked Sendable {
                     : .partialOrUnconfirmed(preservedText: text)
             }
 
-            let expectedCursorAfterPrev: UTF16Range?
-            if let initSel = snapshot.initialSelection {
-                expectedCursorAfterPrev = sentUTF16Count == 0
-                    ? initSel
-                    : UTF16Range(location: initSel.location + sentUTF16Count, length: 0)
+            let check: TargetCheckState
+            if sentUTF16Count == 0 {
+                check = await prober.verifyFocus(
+                    against: snapshot,
+                    expectedSelection: snapshot.initialSelection,
+                    allowUnchangedOriginalSelection: true
+                )
             } else {
-                expectedCursorAfterPrev = nil
+                // Mid-batch: verify ONLY app/window/element identity & security (ignore selection drift).
+                // Electron/Web editors update AXSelectedTextRange asynchronously after synthetic events,
+                // so asserting exact `initSel + sentUTF16Count` falsely aborts long dictations mid-sentence.
+                check = await prober.readbackSample(for: snapshot, expectedRange: nil).checkState
             }
-
-            let check = await prober.verifyFocus(
-                against: snapshot,
-                expectedSelection: expectedCursorAfterPrev,
-                allowUnchangedOriginalSelection: true
-            )
             switch check {
             case .same:
                 break
