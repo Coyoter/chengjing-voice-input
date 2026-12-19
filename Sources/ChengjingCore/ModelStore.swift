@@ -57,8 +57,8 @@ public enum ModelStoreError: Error, Equatable, Sendable {
 
     public var userMessage: String {
         switch self {
-        case .insufficientDiskSpace:
-            return "可用磁碟空間不足，請預留至少 560 MB 後再試。"
+        case .insufficientDiskSpace(_, let requiredBytes):
+            return "可用磁碟空間不足，請預留至少 \(AppMetadata.formatRequiredSize(requiredBytes)) 後再試。"
         case .untrustedRedirect:
             return "下載來源重新導向未通過信任驗證，已停止下載。"
         case .httpStatus(let code):
@@ -131,6 +131,22 @@ public final class ModelStore: NSObject, @unchecked Sendable {
     private var session: URLSession?
     private var lastProgressEmitMonotonic: TimeInterval = 0
     private var observers: [UUID: @Sendable (ModelInstallState) -> Void] = [:]
+
+    public convenience init(
+        descriptor: LocalModelDescriptor,
+        diskChecker: DiskSpaceChecking = SystemDiskSpaceChecker(),
+        clock: ClockProviding = SystemClock()
+    ) {
+        self.init(
+            modelFileURL: descriptor.fileURL,
+            downloadURL: descriptor.downloadURL,
+            expectedBytes: descriptor.expectedBytes,
+            expectedSHA256: descriptor.expectedSHA256,
+            requiredFreeBytes: descriptor.requiredFreeBytes,
+            diskChecker: diskChecker,
+            clock: clock
+        )
+    }
 
     public init(
         modelFileURL: URL = AppMetadata.cohereModelFileURL,

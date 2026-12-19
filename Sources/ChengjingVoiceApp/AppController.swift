@@ -13,6 +13,7 @@ public enum AppTab: Int, CaseIterable, Hashable {
 public final class AppController: ObservableObject {
     public let settingsStore: SettingsStore
     public let modelStore: ModelStore
+    public let qwen3ModelStore: ModelStore
     public let capabilityMonitor: SystemCapabilityMonitor
     public let gestureDetector: GestureDetector
     public let eventTapManager: EventTapManager
@@ -34,6 +35,7 @@ public final class AppController: ObservableObject {
     @Published public var selectedTab: AppTab = .voiceInput
     @Published public var settings: AppSettings
     @Published public var modelState: ModelInstallState
+    @Published public var qwen3ModelState: ModelInstallState
     @Published public var capabilities: CapabilitySnapshot
     @Published public var dictationState: DictationUIState
     @Published public var appleIntelligenceStatus: AppleIntelligenceStatus
@@ -51,7 +53,7 @@ public final class AppController: ObservableObject {
     @Published public var hudCopiedFeedback: Bool = false
     @Published public var recentText: RecentTextEntry? = nil
     @Published public var modelSelectionNotice: String? = nil
-    @Published public var isPendingSwitchToCohereAfterDownload: Bool = false
+    @Published public var pendingSwitchRecognizer: RecognizerPreference? = nil
     @Published public var permissionManualCheckNote: String? = nil
 
     public var onShowSettingsWindow: (() -> Void)?
@@ -61,6 +63,7 @@ public final class AppController: ObservableObject {
 
     private var capabilityTimer: Timer?
     private var modelObserverID: UUID?
+    private var qwen3ModelObserverID: UUID?
     private var polishTestTask: Task<Void, Never>?
     private var lastGestureMonotonic: TimeInterval = 0
     private var pendingAfterConsent: (() -> Void)?
@@ -73,8 +76,10 @@ public final class AppController: ObservableObject {
         let initialSettings = settingsStore.current
         self.settings = initialSettings
 
-        self.modelStore = ModelStore()
+        self.modelStore = ModelStore(descriptor: AppMetadata.cohereModelDescriptor)
         self.modelState = modelStore.state
+        self.qwen3ModelStore = ModelStore(descriptor: AppMetadata.qwen3Asr17BModelDescriptor)
+        self.qwen3ModelState = qwen3ModelStore.state
 
         self.capabilityMonitor = SystemCapabilityMonitor(osVersion: osVersion)
         self.gestureDetector = GestureDetector(targetSide: initialSettings.commandSide)
@@ -97,6 +102,7 @@ public final class AppController: ObservableObject {
         self.coordinator = DictationCoordinator(
             settingsStore: settingsStore,
             modelStore: modelStore,
+            qwen3ModelStore: qwen3ModelStore,
             nanoWorker: nanoWorker,
             appleSpeech: appleSpeech,
             audioCapture: audioCapture,
@@ -135,15 +141,16 @@ public final class AppController: ObservableObject {
                 guard let self else { return }
                 let oldBusy = self.modelState.isBusy
                 self.modelState = newState
-                if newState == .ready && self.isPendingSwitchToCohereAfterDownload {
-                    self.isPendingSwitchToCohereAfterDownload = false
-                    if self.settings.locale.supportsCohere {
-                        self.updateSettings { $0.recognizer = .cohereNanoQ8 }
-                    }
-                } else if !newState.isBusy && newState != .ready && oldBusy {
-                    self.isPendingSwitchToCohereAfterDownload = false
-                }
-                self.onMenuBarStateChanged?()
+                self.handleLocalModelStateTransition(recognizer: .cohereNanoQ8, newState: newState, oldBusy: oldBusy)
+            }
+        }
+
+        qwen3ModelObserverID = qwen3ModelStore.addObserver { [weak self] newState in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let oldBusy = self.qwen3ModelState.isBusy
+                self.qwen3ModelState = newState
+                self.handleLocalModelStateTransition(recognizer: .qwen3Asr17B, newState: newState, oldBusy: oldBusy)
             }
         }
 
@@ -188,12 +195,79 @@ public final class AppController: ObservableObject {
         refreshCapabilities(forceTapRecreate: false)
         startCapabilityTimer()
 
-        // Background startup SHA-256 verification of installed Cohere model (Spec §13).
+        // Background startup SHA-256 verification of installed local GGUF models (Spec §13).
         Task { [weak self] in
             guard let self else { return }
             _ = await self.modelStore.verifyInstalledModelOnStartup()
+            _ = await self.qwen3ModelStore.verifyInstalledModelOnStartup()
             await self.refreshAppleSpeechAvailability()
         }
+    }
+
+    private func handleLocalModelStateTransition(
+        recognizer: RecognizerPreference,
+        newState: ModelInstallState,
+        oldBusy: Bool
+    ) {
+        if newState == .ready && pendingSwitchRecognizer == recognizer {
+            pendingSwitchRecognizer = nil
+            if settings.locale.isSupported(by: recognizer) {
+                updateSettings { $0.recognizer = recognizer }
+            }
+        } else if newState == .missing && pendingSwitchRecognizer == recognizer && oldBusy {
+            pendingSwitchRecognizer = nil
+        }
+        onMenuBarStateChanged?()
+    }
+
+    public func modelState(for recognizer: RecognizerPreference) -> ModelInstallState {
+        switch recognizer {
+        case .cohereNanoQ8:
+            return modelState
+        case .qwen3Asr17B:
+            return qwen3ModelState
+        case .appleSpeech:
+            return .ready
+        }
+    }
+
+    public func modelStore(for recognizer: RecognizerPreference) -> ModelStore? {
+        switch recognizer {
+        case .cohereNanoQ8:
+            return modelStore
+        case .qwen3Asr17B:
+            return qwen3ModelStore
+        case .appleSpeech:
+            return nil
+        }
+    }
+
+    public var isAnyLocalModelBusy: Bool {
+        modelState.isBusy || qwen3ModelState.isBusy
+    }
+
+    public var busyDownloadRecognizer: RecognizerPreference? {
+        if qwen3ModelState.isBusy { return .qwen3Asr17B }
+        if modelState.isBusy { return .cohereNanoQ8 }
+        return nil
+    }
+
+    /// Which local GGUF recognizer should currently occupy the Hero Banner download card (if any).
+    public var heroDownloadRecognizer: RecognizerPreference? {
+        if let busy = busyDownloadRecognizer {
+            return busy
+        }
+        if let pending = pendingSwitchRecognizer, modelState(for: pending) != .ready {
+            return pending
+        }
+        if settings.recognizer.isLocalGGUF && modelState(for: settings.recognizer) != .ready {
+            return settings.recognizer
+        }
+        return nil
+    }
+
+    public var isCurrentRecognizerReady: Bool {
+        !settings.recognizer.isLocalGGUF || modelState(for: settings.recognizer) == .ready
     }
 
     public func shouldSuppressReopen() -> Bool {
@@ -211,6 +285,9 @@ public final class AppController: ObservableObject {
         textInjector.flushPendingClipboardRestoresImmediately()
         if modelState.isBusy {
             modelStore.cancelDownload()
+        }
+        if qwen3ModelState.isBusy {
+            qwen3ModelStore.cancelDownload()
         }
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
@@ -266,10 +343,12 @@ public final class AppController: ObservableObject {
 
     public func selectRecognizer(_ choice: RecognizerPreference) {
         modelSelectionNotice = nil
+        guard !isAnyLocalModelBusy else { return }
+
         switch choice {
         case .appleSpeech:
             guard osVersion.supportsAppleSpeechAndIntelligence else { return }
-            isPendingSwitchToCohereAfterDownload = false
+            pendingSwitchRecognizer = nil
             updateSettings { $0.recognizer = .appleSpeech }
 
         case .cohereNanoQ8:
@@ -278,22 +357,54 @@ public final class AppController: ObservableObject {
                 return
             }
             if modelState == .ready {
+                pendingSwitchRecognizer = nil
                 updateSettings { $0.recognizer = .cohereNanoQ8 }
             } else {
-                // Keep Apple Speech active until Cohere completes download + SHA-256 verification (MOD05).
-                isPendingSwitchToCohereAfterDownload = true
+                // Keep active recognizer until download + SHA-256 verification succeeds (MOD05).
+                pendingSwitchRecognizer = .cohereNanoQ8
                 _ = modelStore.startDownload()
+            }
+
+        case .qwen3Asr17B:
+            if qwen3ModelState == .ready {
+                pendingSwitchRecognizer = nil
+                updateSettings { $0.recognizer = .qwen3Asr17B }
+            } else {
+                pendingSwitchRecognizer = .qwen3Asr17B
+                _ = qwen3ModelStore.startDownload()
             }
         }
     }
 
+    public func startLocalModelDownload(for recognizer: RecognizerPreference? = nil) {
+        let target = recognizer ?? heroDownloadRecognizer ?? settings.recognizer
+        guard target.isLocalGGUF, let store = modelStore(for: target) else { return }
+        if target != settings.recognizer {
+            pendingSwitchRecognizer = target
+        }
+        _ = store.startDownload()
+    }
+
+    public func cancelLocalModelDownload() {
+        if qwen3ModelState.isBusy {
+            qwen3ModelStore.cancelDownload()
+        }
+        if modelState.isBusy {
+            modelStore.cancelDownload()
+        }
+        pendingSwitchRecognizer = nil
+    }
+
+    public func dismissPendingDownloadFailure() {
+        pendingSwitchRecognizer = nil
+    }
+
     public func startCohereDownload() {
-        _ = modelStore.startDownload()
+        startLocalModelDownload(for: .cohereNanoQ8)
     }
 
     public func cancelCohereDownload() {
-        isPendingSwitchToCohereAfterDownload = false
-        modelStore.cancelDownload()
+        cancelLocalModelDownload()
     }
 
     public func selectPolisher(_ choice: PolisherPreference) {

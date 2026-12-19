@@ -66,10 +66,13 @@ public final class DictationCoordinator {
     public static let noticeAutoHideSeconds: TimeInterval = 4.8
     public static let cohereFirstPreviewDelaySeconds: TimeInterval = 0.45
     public static let coherePreviewIntervalSeconds: TimeInterval = 0.55
+    public static let qwen3FirstPreviewDelaySeconds: TimeInterval = 0.60
+    public static let qwen3PreviewIntervalSeconds: TimeInterval = 0.85
     public static let coherePreviewMaxWindowSamples: Int = 16 * 16_000
 
     private let settingsStore: SettingsStore
     private let modelStore: ModelStore
+    private let qwen3ModelStore: ModelStore?
     private let nanoWorker: NanoWorkerManaging
     private let appleSpeech: AppleSpeechRecognizing
     private let audioCapture: AudioCapturing
@@ -102,6 +105,7 @@ public final class DictationCoordinator {
     public init(
         settingsStore: SettingsStore,
         modelStore: ModelStore,
+        qwen3ModelStore: ModelStore? = nil,
         nanoWorker: NanoWorkerManaging,
         appleSpeech: AppleSpeechRecognizing,
         audioCapture: AudioCapturing,
@@ -114,6 +118,7 @@ public final class DictationCoordinator {
     ) {
         self.settingsStore = settingsStore
         self.modelStore = modelStore
+        self.qwen3ModelStore = qwen3ModelStore
         self.nanoWorker = nanoWorker
         self.appleSpeech = appleSpeech
         self.audioCapture = audioCapture
@@ -207,6 +212,17 @@ public final class DictationCoordinator {
 
     // MARK: - Round Lifecycle
 
+    private nonisolated func store(for recognizer: RecognizerPreference) -> ModelStore? {
+        switch recognizer {
+        case .cohereNanoQ8:
+            return modelStore
+        case .qwen3Asr17B:
+            return qwen3ModelStore
+        case .appleSpeech:
+            return nil
+        }
+    }
+
     private func startRound(isTrial: Bool) {
         noticeHideTask?.cancel()
         noticeHideTask = nil
@@ -215,21 +231,24 @@ public final class DictationCoordinator {
         let snapshot = settingsStore.snapshot()
         let roundID = UUID()
 
-        // Check Cohere model readiness before opening mic (Spec §12).
-        if snapshot.recognizer == .cohereNanoQ8 && !modelStore.isReady {
-            if isTrial {
-                showNotice(message: "請先下載 Cohere 模型再試說。", preservedText: nil)
-                onModelMissingPrompt?()
-            } else {
-                // In external mode, guide via HUD notice without stealing focus by popping main window!
-                showNotice(message: "尚未下載語音模型，請先從選單列開啟設定完成下載。", preservedText: nil)
+        // Check local GGUF model readiness before opening mic (Spec §12).
+        if snapshot.recognizer.isLocalGGUF {
+            let activeStore = store(for: snapshot.recognizer)
+            if activeStore?.isReady != true {
+                if isTrial {
+                    showNotice(message: "請先下載 \(snapshot.recognizer.footerName) 模型再試說。", preservedText: nil)
+                    onModelMissingPrompt?()
+                } else {
+                    // In external mode, guide via HUD notice without stealing focus by popping main window!
+                    showNotice(message: "尚未下載語音模型，請先從選單列開啟設定完成下載。", preservedText: nil)
+                }
+                return
             }
-            return
-        }
 
-        if snapshot.recognizer == .cohereNanoQ8 && !snapshot.locale.supportsCohere {
-            showNotice(message: "Cohere 模型不支援廣東話，請改用 Apple Speech 或更換語言。", preservedText: nil)
-            return
+            if !snapshot.locale.isSupported(by: snapshot.recognizer) {
+                showNotice(message: "\(snapshot.recognizer.footerName) 尚未支援廣東話，請改用 Qwen3-ASR 1.7B、Apple Speech 或更換語言。", preservedText: nil)
+                return
+            }
         }
 
         activeRoundID = roundID
@@ -238,7 +257,7 @@ public final class DictationCoordinator {
         activeTarget = nil
         listeningStartMonotonic = nil
 
-        let prepTitle = snapshot.recognizer == .cohereNanoQ8 ? "正在準備 Cohere Nano" : "正在準備 Apple Speech"
+        let prepTitle = "正在準備 \(snapshot.recognizer.footerName)"
         emitUIState(DictationUIState(
             roundID: roundID,
             isTrial: isTrial,
@@ -292,12 +311,13 @@ public final class DictationCoordinator {
                 group.addTask { [weak self] in
                     guard let self else { throw CancellationError() }
                     switch settings.recognizer {
-                    case .cohereNanoQ8:
-                        guard let langCode = settings.locale.cohereLanguageCode else {
-                            throw NanoWorkerError.inferenceFailed("unsupported_locale")
+                    case .cohereNanoQ8, .qwen3Asr17B:
+                        guard let langCode = settings.locale.localWorkerLanguageCode(for: settings.recognizer),
+                              let activeStore = self.store(for: settings.recognizer) else {
+                            throw NanoWorkerError.inferenceFailed("unsupported_locale_or_model")
                         }
                         _ = try await self.nanoWorker.prepareSession(
-                            modelURL: self.modelStore.installedModelURL,
+                            modelURL: activeStore.installedModelURL,
                             languageCode: langCode
                         )
                         return AudioCaptureService.makeCohereFormat()
@@ -411,7 +431,7 @@ public final class DictationCoordinator {
         }
 
         listeningStartMonotonic = clock.monotonicSeconds()
-        let listenTitle = settings.recognizer == .cohereNanoQ8 ? "聆聽中 · Cohere Nano" : "聆聽中"
+        let listenTitle = settings.recognizer.isLocalGGUF ? "聆聽中 · \(settings.recognizer.footerName)" : "聆聽中"
         emitUIState(DictationUIState(
             roundID: roundID,
             isTrial: isTrial,
@@ -426,7 +446,7 @@ public final class DictationCoordinator {
         ))
 
         startListeningTimer(roundID: roundID)
-        if settings.recognizer == .cohereNanoQ8 {
+        if settings.recognizer.isLocalGGUF {
             startCoherePreviewLoop(roundID: roundID, settings: settings)
         }
     }
@@ -493,10 +513,10 @@ public final class DictationCoordinator {
         let finalSourceText: String
         do {
             switch settings.recognizer {
-            case .cohereNanoQ8:
+            case .cohereNanoQ8, .qwen3Asr17B:
                 let samples = audioCapture.snapshotFloat16kSamples()
                 guard !samples.isEmpty,
-                      let langCode = settings.locale.cohereLanguageCode else {
+                      let langCode = settings.locale.localWorkerLanguageCode(for: settings.recognizer) else {
                     throw NanoWorkerError.inferenceFailed("empty_audio")
                 }
                 let response = try await nanoWorker.transcribe(
@@ -800,14 +820,17 @@ public final class DictationCoordinator {
     private func startCoherePreviewLoop(roundID: UUID, settings: AppSettings) {
         previewTask?.cancel()
         isPreviewInFlight = false
-        guard let langCode = settings.locale.cohereLanguageCode else { return }
+        guard let langCode = settings.locale.localWorkerLanguageCode(for: settings.recognizer) else { return }
+        let firstDelay = settings.recognizer == .qwen3Asr17B ? Self.qwen3FirstPreviewDelaySeconds : Self.cohereFirstPreviewDelaySeconds
+        let interval = settings.recognizer == .qwen3Asr17B ? Self.qwen3PreviewIntervalSeconds : Self.coherePreviewIntervalSeconds
+        let previewTimeout: TimeInterval = settings.recognizer == .qwen3Asr17B ? 12.0 : 8.0
 
         previewTask = Task { [weak self] in
             var isFirstTick = true
             var lastDecodedSampleCount = 0
             while !Task.isCancelled {
                 guard let self else { return }
-                let delaySec = isFirstTick ? Self.cohereFirstPreviewDelaySeconds : Self.coherePreviewIntervalSeconds
+                let delaySec = isFirstTick ? firstDelay : interval
                 isFirstTick = false
                 try? await self.clock.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
                 guard !Task.isCancelled, self.isStillActive(roundID: roundID, expectedPhase: .listening) else { return }
@@ -833,7 +856,7 @@ public final class DictationCoordinator {
                         kind: .preview,
                         languageCode: langCode,
                         samples: windowArray,
-                        timeoutSeconds: 8.0
+                        timeoutSeconds: previewTimeout
                     )
                     self.isPreviewInFlight = false
                     guard !Task.isCancelled, self.isStillActive(roundID: roundID, expectedPhase: .listening) else { return }

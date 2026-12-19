@@ -31,7 +31,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     public func updateIcon() {
         guard let button = statusItem.button, let controller else { return }
-        let isBusy = controller.dictationState.phase.isBusy || controller.modelState.isBusy
+        let isBusy = controller.dictationState.phase.isBusy || controller.isAnyLocalModelBusy
         let symbolName = isBusy ? "waveform.circle.fill" : "waveform"
         let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: AppMetadata.displayName)
         img?.isTemplate = true
@@ -46,33 +46,36 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         updateIcon()
 
         // 1. Download progress (shown only when downloading/verifying)
-        switch controller.modelState {
-        case .connecting:
-            let item = NSMenuItem(title: "正在連線下載 Cohere Nano…", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-            menu.addItem(.separator())
-        case .downloading(let written, let total):
-            let wMB = String(format: "%.1f", Double(written) / 1_000_000.0)
-            let tMB = String(format: "%.1f", Double(total) / 1_000_000.0)
-            let item = NSMenuItem(
-                title: "正在下載 Cohere Nano：\(wMB) / \(tMB) MB（\(controller.modelState.floorPercent)%）",
-                action: nil,
-                keyEquivalent: ""
-            )
-            item.isEnabled = false
-            menu.addItem(item)
-            let cancelDL = NSMenuItem(title: "取消模型下載", action: #selector(cancelDownloadAction), keyEquivalent: "")
-            cancelDL.target = self
-            menu.addItem(cancelDL)
-            menu.addItem(.separator())
-        case .verifying:
-            let item = NSMenuItem(title: "正在驗證 Cohere Nano 模型…", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-            menu.addItem(.separator())
-        case .missing, .ready, .failed:
-            break
+        if let dlRec = controller.busyDownloadRecognizer {
+            let dlState = controller.modelState(for: dlRec)
+            let name = dlRec.footerName
+            switch dlState {
+            case .connecting:
+                let item = NSMenuItem(title: "正在連線下載 \(name)…", action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                menu.addItem(item)
+                menu.addItem(.separator())
+            case .downloading(let written, let total):
+                let progressStr = AppMetadata.formatDownloadProgress(written: written, total: total)
+                let item = NSMenuItem(
+                    title: "正在下載 \(name)：\(progressStr)（\(dlState.floorPercent)%）",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                item.isEnabled = false
+                menu.addItem(item)
+                let cancelDL = NSMenuItem(title: "取消模型下載", action: #selector(cancelDownloadAction), keyEquivalent: "")
+                cancelDL.target = self
+                menu.addItem(cancelDL)
+                menu.addItem(.separator())
+            case .verifying:
+                let item = NSMenuItem(title: "正在驗證 \(name) 模型…", action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                menu.addItem(item)
+                menu.addItem(.separator())
+            case .missing, .ready, .failed:
+                break
+            }
         }
 
         // 2. Non-clickable current status
@@ -135,7 +138,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         if controller.dictationState.phase.isBusy {
             return controller.dictationState.statusTitle
         }
-        if controller.settings.recognizer == .cohereNanoQ8 && controller.modelState != .ready {
+        if !controller.isCurrentRecognizerReady {
             return "狀態：尚未下載語音模型"
         }
         if controller.capabilities.needsPermissionAttentionDot {
@@ -156,7 +159,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func cancelDownloadAction() {
-        controller?.cancelCohereDownload()
+        controller?.cancelLocalModelDownload()
     }
 
     @objc private func copyRecentAction() {

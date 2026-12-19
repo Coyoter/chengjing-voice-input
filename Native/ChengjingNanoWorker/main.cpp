@@ -153,7 +153,69 @@ bool contains_case_insensitive(const char * haystack, const char * needle) {
 }
 
 bool is_allowed_language(const std::string & lang) {
-    return lang == "zh" || lang == "en" || lang == "ja" || lang == "ko";
+    return lang == "zh" || lang == "en" || lang == "ja" || lang == "ko" || lang == "yue";
+}
+
+bool is_ascii_word_char(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+void append_chunk_text(std::string & out, const std::string & piece) {
+    size_t start = 0;
+    while (start < piece.size() && (piece[start] == ' ' || piece[start] == '\t' || piece[start] == '\r' || piece[start] == '\n')) {
+        ++start;
+    }
+    size_t end = piece.size();
+    while (end > start && (piece[end - 1] == ' ' || piece[end - 1] == '\t' || piece[end - 1] == '\r' || piece[end - 1] == '\n')) {
+        --end;
+    }
+    if (start >= end) {
+        return;
+    }
+    std::string trimmed = piece.substr(start, end - start);
+    if (!out.empty() &&
+        is_ascii_word_char(static_cast<unsigned char>(out.back())) &&
+        is_ascii_word_char(static_cast<unsigned char>(trimmed.front()))) {
+        out.push_back(' ');
+    }
+    out.append(trimmed);
+}
+
+// Splits long (>35s) 16 kHz audio for context-capped models (e.g. Qwen3-ASR) at the quietest 100 ms
+// window within [28s, 35s] of each segment so 1-5 minute dictations never exceed KV context limits.
+std::vector<std::pair<size_t, size_t>> compute_energy_chunks(const std::vector<float> & pcm) {
+    constexpr size_t kMaxChunk = 35U * 16000U;
+    constexpr size_t kMinCut = 28U * 16000U;
+    constexpr size_t kWin = 1600U; // 100 ms
+    constexpr size_t kStep = 400U; // 25 ms
+
+    std::vector<std::pair<size_t, size_t>> chunks;
+    size_t total = pcm.size();
+    size_t pos = 0;
+    while (pos < total) {
+        if (total - pos <= kMaxChunk) {
+            chunks.emplace_back(pos, total - pos);
+            break;
+        }
+        size_t search_start = pos + kMinCut;
+        size_t search_end = pos + kMaxChunk - kWin;
+        size_t best_cut = pos + kMaxChunk;
+        double best_energy = 1e30;
+        for (size_t s = search_start; s <= search_end; s += kStep) {
+            double e = 0.0;
+            for (size_t i = 0; i < kWin; ++i) {
+                double v = static_cast<double>(pcm[s + i]);
+                e += v * v;
+            }
+            if (e < best_energy) {
+                best_energy = e;
+                best_cut = s + (kWin / 2);
+            }
+        }
+        chunks.emplace_back(pos, best_cut - pos);
+        pos = best_cut;
+    }
+    return chunks;
 }
 
 transcribe_status open_session(const std::string & model_path,
@@ -234,7 +296,10 @@ int main(int argc, char ** argv) {
     const char * variant = transcribe_model_variant_string(model);
     const char * backend_name = transcribe_model_backend(model);
 
-    if (!contains_case_insensitive(arch, "cohere") || !contains_case_insensitive(variant, "nano")) {
+    const bool is_cohere_nano = contains_case_insensitive(arch, "cohere") && contains_case_insensitive(variant, "nano");
+    const bool is_qwen3_asr = contains_case_insensitive(arch, "qwen3_asr");
+
+    if (!is_cohere_nano && !is_qwen3_asr) {
         transcribe_session_free(session);
         send_handshake(4, "unexpected_model_variant");
         return 5;
@@ -323,38 +388,59 @@ int main(int argc, char ** argv) {
         params.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
         params.language = lang.c_str();
 
-        transcribe_status run_status = transcribe_run(session,
-                                                      pcm.data(),
-                                                      static_cast<int>(sample_count),
-                                                      &params);
-
-        // Recoverable backend error: reload once on CPU and retry.
-        if (run_status == TRANSCRIBE_ERR_BACKEND) {
-            transcribe_session_free(session);
-            session = nullptr;
-            if (open_session(model_path, TRANSCRIBE_BACKEND_CPU, &session) == TRANSCRIBE_OK && session) {
-                transcribe_set_abort_callback(session, abort_callback, nullptr);
-                run_status = transcribe_run(session,
-                                            pcm.data(),
-                                            static_cast<int>(sample_count),
-                                            &params);
+        auto run_slice = [&](const float * data, size_t count, std::string & out_text, bool & out_truncated) -> transcribe_status {
+            transcribe_status st = transcribe_run(session, data, static_cast<int>(count), &params);
+            if (st == TRANSCRIBE_ERR_BACKEND) {
+                transcribe_session_free(session);
+                session = nullptr;
+                if (open_session(model_path, TRANSCRIBE_BACKEND_CPU, &session) == TRANSCRIBE_OK && session) {
+                    transcribe_set_abort_callback(session, abort_callback, nullptr);
+                    st = transcribe_run(session, data, static_cast<int>(count), &params);
+                }
             }
+            if (st == TRANSCRIBE_OK || st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED) {
+                const char * raw = transcribe_full_text(session);
+                out_text = raw ? std::string(raw) : std::string();
+                out_truncated = (st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED) || transcribe_was_truncated(session);
+            }
+            return st;
+        };
+
+        std::string combined_text;
+        bool any_truncated = false;
+        transcribe_status final_status = TRANSCRIBE_OK;
+
+        if (is_qwen3_asr && pcm.size() > 35U * 16000U) {
+            auto chunks = compute_energy_chunks(pcm);
+            for (const auto & chunk : chunks) {
+                if (g_abort_requested.load(std::memory_order_relaxed)) {
+                    final_status = TRANSCRIBE_ERR_ABORTED;
+                    break;
+                }
+                std::string piece;
+                bool piece_truncated = false;
+                transcribe_status st = run_slice(pcm.data() + chunk.first, chunk.second, piece, piece_truncated);
+                if (st != TRANSCRIBE_OK && st != TRANSCRIBE_ERR_OUTPUT_TRUNCATED) {
+                    final_status = st;
+                    break;
+                }
+                append_chunk_text(combined_text, piece);
+                if (piece_truncated) {
+                    any_truncated = true;
+                }
+            }
+        } else {
+            final_status = run_slice(pcm.data(), pcm.size(), combined_text, any_truncated);
         }
 
-        if (run_status == TRANSCRIBE_OK) {
-            const char * raw = transcribe_full_text(session);
-            std::string text = raw ? std::string(raw) : std::string();
-            if (transcribe_was_truncated(session)) {
-                if (!send_response(request_id, kStatusTruncated, text)) break;
+        if (final_status == TRANSCRIBE_OK || final_status == TRANSCRIBE_ERR_OUTPUT_TRUNCATED) {
+            if (any_truncated) {
+                if (!send_response(request_id, kStatusTruncated, combined_text)) break;
             } else {
-                if (!send_response(request_id, kStatusOK, text)) break;
+                if (!send_response(request_id, kStatusOK, combined_text)) break;
             }
-        } else if (run_status == TRANSCRIBE_ERR_OUTPUT_TRUNCATED) {
-            const char * raw = transcribe_full_text(session);
-            std::string text = raw ? std::string(raw) : std::string();
-            if (!send_response(request_id, kStatusTruncated, text)) break;
         } else {
-            if (!send_response(request_id, kStatusFailed, transcribe_status_string(run_status))) break;
+            if (!send_response(request_id, kStatusFailed, transcribe_status_string(final_status))) break;
         }
     }
 

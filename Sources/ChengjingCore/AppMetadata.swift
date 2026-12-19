@@ -4,8 +4,8 @@ public enum AppMetadata {
     public static let displayName = "澄境語音輸入法"
     public static let internalName = "ChengjingVoice"
     public static let defaultBundleIdentifier = "local.chengjing.voiceinput"
-    public static let version = "1.0.1"
-    public static let build = "2"
+    public static let version = "1.1.0"
+    public static let build = "3"
     public static let currentCloudConsentVersion = 1
 
     /// Unique 64-bit tag attached to CGEventSource.userData on self-posted events.
@@ -23,6 +23,37 @@ public enum AppMetadata {
     public static let cohereRequiredFreeBytes: Int64 = cohereExpectedBytes + cohereDiskSafetyMarginBytes
     public static let cohereDisplaySizeMB = "527.8"
     public static let cohereDisplayRoundedMB = "528 MB"
+
+    // Pinned Qwen3-ASR 1.7B Q8_0 GGUF artifact (Apache-2.0, handy-computer/Qwen3-ASR-1.7B-gguf)
+    public static let qwen3Asr17BFilename = "Qwen3-ASR-1.7B-Q8_0.gguf"
+    public static let qwen3Asr17BRevision = "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f"
+    public static let qwen3Asr17BDownloadURL = URL(
+        string: "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f/Qwen3-ASR-1.7B-Q8_0.gguf"
+    )!
+    public static let qwen3Asr17BExpectedBytes: Int64 = 2_185_030_624
+    public static let qwen3Asr17BExpectedSHA256 = "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7"
+    public static let qwen3Asr17BDiskSafetyMarginBytes: Int64 = 64_000_000
+    public static let qwen3Asr17BRequiredFreeBytes: Int64 = qwen3Asr17BExpectedBytes + qwen3Asr17BDiskSafetyMarginBytes
+    public static let qwen3Asr17BDisplaySize = "2.19 GB"
+
+    public static func formatRequiredSize(_ bytes: Int64) -> String {
+        if bytes >= 1_000_000_000 {
+            return String(format: "%.2f GB", Double(bytes) / 1_000_000_000.0)
+        }
+        let mb = Int(ceil(Double(bytes) / 1_000_000.0))
+        return "\(mb) MB"
+    }
+
+    public static func formatDownloadProgress(written: Int64, total: Int64) -> String {
+        if total >= 1_000_000_000 {
+            let wGB = String(format: "%.2f", Double(written) / 1_000_000_000.0)
+            let tGB = String(format: "%.2f", Double(total) / 1_000_000_000.0)
+            return "\(wGB) / \(tGB) GB"
+        }
+        let wMB = String(format: "%.1f", Double(written) / 1_000_000.0)
+        let tMB = String(format: "%.1f", Double(total) / 1_000_000.0)
+        return "\(wMB) / \(tMB) MB"
+    }
 
     // OpenRouter endpoints (Spec §15)
     public static let openRouterModelsURL = URL(string: "https://openrouter.ai/api/v1/models")!
@@ -57,6 +88,53 @@ public enum AppMetadata {
 
     public static var cohereModelFileURL: URL {
         modelsDirectory.appendingPathComponent(cohereModelFilename, isDirectory: false)
+    }
+
+    public static var qwen3Asr17BModelFileURL: URL {
+        modelsDirectory.appendingPathComponent(qwen3Asr17BFilename, isDirectory: false)
+    }
+
+    public static var cohereModelDescriptor: LocalModelDescriptor {
+        LocalModelDescriptor(
+            recognizer: .cohereNanoQ8,
+            displayName: "Cohere Transcribe 2 Nano",
+            shortName: "Cohere Nano",
+            filename: cohereModelFilename,
+            revision: cohereModelRevision,
+            downloadURL: cohereDownloadURL,
+            expectedBytes: cohereExpectedBytes,
+            expectedSHA256: cohereExpectedSHA256,
+            requiredFreeBytes: cohereRequiredFreeBytes,
+            displaySize: cohereDisplayRoundedMB,
+            verifyingSizeText: "\(cohereDisplaySizeMB) / \(cohereDisplaySizeMB) MB"
+        )
+    }
+
+    public static var qwen3Asr17BModelDescriptor: LocalModelDescriptor {
+        LocalModelDescriptor(
+            recognizer: .qwen3Asr17B,
+            displayName: "Qwen3-ASR 1.7B",
+            shortName: "Qwen3-ASR 1.7B",
+            filename: qwen3Asr17BFilename,
+            revision: qwen3Asr17BRevision,
+            downloadURL: qwen3Asr17BDownloadURL,
+            expectedBytes: qwen3Asr17BExpectedBytes,
+            expectedSHA256: qwen3Asr17BExpectedSHA256,
+            requiredFreeBytes: qwen3Asr17BRequiredFreeBytes,
+            displaySize: qwen3Asr17BDisplaySize,
+            verifyingSizeText: "\(qwen3Asr17BDisplaySize) / \(qwen3Asr17BDisplaySize)"
+        )
+    }
+
+    public static func localModelDescriptor(for recognizer: RecognizerPreference) -> LocalModelDescriptor? {
+        switch recognizer {
+        case .cohereNanoQ8:
+            return cohereModelDescriptor
+        case .qwen3Asr17B:
+            return qwen3Asr17BModelDescriptor
+        case .appleSpeech:
+            return nil
+        }
     }
 
     public static var cachesDirectory: URL {

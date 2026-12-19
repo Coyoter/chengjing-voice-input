@@ -16,22 +16,19 @@ struct VoiceInputView: View {
             }
         }
 
-        let showDownloadHero = (controller.settings.recognizer == .cohereNanoQ8 && controller.modelState != .ready)
-            || controller.isPendingSwitchToCohereAfterDownload
-            || controller.modelState.isBusy
-
-        if showDownloadHero {
-            switch controller.modelState {
+        if let dlRec = controller.heroDownloadRecognizer,
+           let desc = AppMetadata.localModelDescriptor(for: dlRec) {
+            switch controller.modelState(for: dlRec) {
             case .missing:
-                return .firstSetup
+                return .firstSetup(desc)
             case .connecting:
-                return .connecting
+                return .connecting(desc)
             case .downloading(let written, let total):
-                return .downloading(written: written, total: total)
+                return .downloading(desc, written: written, total: total)
             case .verifying:
-                return .verifying
+                return .verifying(desc)
             case .failed(let err):
-                return .downloadFailed(err)
+                return .downloadFailed(desc, err)
             case .ready:
                 break
             }
@@ -44,11 +41,11 @@ struct VoiceInputView: View {
     }
 
     private enum HeroMode {
-        case firstSetup
-        case connecting
-        case downloading(written: Int64, total: Int64)
-        case verifying
-        case downloadFailed(ModelStoreError)
+        case firstSetup(LocalModelDescriptor)
+        case connecting(LocalModelDescriptor)
+        case downloading(LocalModelDescriptor, written: Int64, total: Int64)
+        case verifying(LocalModelDescriptor)
+        case downloadFailed(LocalModelDescriptor, ModelStoreError)
         case waitingPermissions
         case ready
         case trialListening
@@ -82,19 +79,22 @@ struct VoiceInputView: View {
 
             Group {
                 switch heroMode {
-                case .firstSetup:
+                case .firstSetup(let desc):
                     downloadHeroContent(
+                        modelTitle: desc.displayName,
                         statusIcon: "arrow.down.to.line",
                         isSpinner: false,
                         statusText: "首次設定",
                         detailText: "首次下載後即可離線辨識。",
-                        primaryTitle: "下載模型 · \(AppMetadata.cohereDisplayRoundedMB)",
-                        primaryAction: { controller.startCohereDownload() },
+                        primaryTitle: "下載模型 · \(desc.displaySize)",
+                        primaryAction: { controller.startLocalModelDownload(for: desc.recognizer) },
+                        showReturnButton: controller.pendingSwitchRecognizer != nil,
                         isAlert: false
                     )
 
-                case .connecting:
+                case .connecting(let desc):
                     busyDownloadHero(
+                        modelTitle: desc.displayName,
                         statusText: "正在連線…",
                         writtenText: "正在連線至模型來源…",
                         percentText: "",
@@ -103,36 +103,39 @@ struct VoiceInputView: View {
                         showCancel: true
                     )
 
-                case .downloading(let written, let total):
-                    let writtenMB = String(format: "%.1f", Double(written) / 1_000_000.0)
-                    let totalMB = String(format: "%.1f", Double(total) / 1_000_000.0)
+                case .downloading(let desc, let written, let total):
+                    let dlState = controller.modelState(for: desc.recognizer)
                     busyDownloadHero(
+                        modelTitle: desc.displayName,
                         statusText: "正在下載",
-                        writtenText: "\(writtenMB) / \(totalMB) MB",
-                        percentText: "\(controller.modelState.floorPercent)%",
-                        fraction: controller.modelState.progressFraction,
+                        writtenText: AppMetadata.formatDownloadProgress(written: written, total: total),
+                        percentText: "\(dlState.floorPercent)%",
+                        fraction: dlState.progressFraction,
                         footnote: "可關閉視窗，下載會在背景繼續。",
                         showCancel: true
                     )
 
-                case .verifying:
+                case .verifying(let desc):
                     busyDownloadHero(
+                        modelTitle: desc.displayName,
                         statusText: "驗證模型",
-                        writtenText: "\(AppMetadata.cohereDisplaySizeMB) / \(AppMetadata.cohereDisplaySizeMB) MB",
+                        writtenText: desc.verifyingSizeText,
                         percentText: "100%",
                         fraction: 1.0,
                         footnote: "檔案驗證完成後即可使用。",
                         showCancel: false
                     )
 
-                case .downloadFailed(let error):
+                case .downloadFailed(let desc, let error):
                     downloadHeroContent(
+                        modelTitle: desc.displayName,
                         statusIcon: "exclamationmark.triangle.fill",
                         isSpinner: false,
                         statusText: "下載未完成",
                         detailText: error.userMessage,
                         primaryTitle: "重新下載",
-                        primaryAction: { controller.startCohereDownload() },
+                        primaryAction: { controller.startLocalModelDownload(for: desc.recognizer) },
+                        showReturnButton: controller.pendingSwitchRecognizer != nil,
                         isAlert: true
                     )
 
@@ -170,8 +173,7 @@ struct VoiceInputView: View {
             ? "Enter 輸入並送出，Esc 取消。"
             : "Enter 只輸入文字，Esc 取消。"
 
-        let canTrial = controller.capabilities.isMicrophoneAuthorized &&
-            (controller.settings.recognizer == .appleSpeech || controller.modelState == .ready)
+        let canTrial = controller.capabilities.isMicrophoneAuthorized && controller.isCurrentRecognizerReady
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -244,12 +246,14 @@ struct VoiceInputView: View {
     }
 
     private func downloadHeroContent(
+        modelTitle: String,
         statusIcon: String,
         isSpinner: Bool,
         statusText: String,
         detailText: String,
         primaryTitle: String,
         primaryAction: @escaping () -> Void,
+        showReturnButton: Bool,
         isAlert: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -266,7 +270,7 @@ struct VoiceInputView: View {
                     .foregroundStyle(isAlert ? palette.onHeroAlert : palette.mint)
             }
 
-            Text("Cohere Transcribe 2 Nano")
+            Text(modelTitle)
                 .font(.system(size: 23, weight: .semibold, design: .rounded))
                 .tracking(-0.25)
                 .foregroundStyle(Color.white)
@@ -278,7 +282,16 @@ struct VoiceInputView: View {
 
             HStack(spacing: 18) {
                 PillButton(title: primaryTitle, systemImage: "arrow.down.to.line", style: .mint, palette: palette, action: primaryAction)
-                if controller.osVersion.supportsAppleSpeechAndIntelligence {
+                if showReturnButton {
+                    Button {
+                        controller.dismissPendingDownloadFailure()
+                    } label: {
+                        Text("取消")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.9))
+                    }
+                    .buttonStyle(PressFadeButtonStyle())
+                } else if controller.osVersion.supportsAppleSpeechAndIntelligence {
                     Button {
                         controller.selectRecognizer(.appleSpeech)
                     } label: {
@@ -295,6 +308,7 @@ struct VoiceInputView: View {
     }
 
     private func busyDownloadHero(
+        modelTitle: String,
         statusText: String,
         writtenText: String,
         percentText: String,
@@ -310,7 +324,7 @@ struct VoiceInputView: View {
                     .foregroundStyle(palette.mint)
             }
 
-            Text("Cohere Transcribe 2 Nano")
+            Text(modelTitle)
                 .font(.system(size: 23, weight: .semibold, design: .rounded))
                 .tracking(-0.25)
                 .foregroundStyle(Color.white)
@@ -346,7 +360,7 @@ struct VoiceInputView: View {
                 Spacer()
                 if showCancel {
                     Button {
-                        controller.cancelCohereDownload()
+                        controller.cancelLocalModelDownload()
                     } label: {
                         Text("取消下載")
                             .font(.system(size: 12, weight: .medium))
@@ -531,51 +545,68 @@ struct VoiceInputView: View {
         if let notice = controller.modelSelectionNotice {
             return notice
         }
-        if controller.modelState.isBusy {
+        if controller.isAnyLocalModelBusy {
             return "模型準備中，請稍候。"
         }
-        if controller.settings.recognizer == .cohereNanoQ8 && controller.modelState != .ready {
-            return "Cohere 首次下載約 \(AppMetadata.cohereDisplayRoundedMB)。"
+        if let desc = AppMetadata.localModelDescriptor(for: controller.settings.recognizer),
+           controller.modelState(for: controller.settings.recognizer) != .ready {
+            return "\(desc.shortName) 首次下載約 \(desc.displaySize)。"
         }
-        return controller.settings.recognizer == .cohereNanoQ8
+        return controller.settings.recognizer.isLocalGGUF
             ? "分段預覽，結束時辨識完整語音。"
             : "即時顯示辨識結果。"
     }
 
     private var languageSubtitle: String {
-        if controller.settings.recognizer == .cohereNanoQ8 {
+        if controller.settings.recognizer.isLocalGGUF {
             return "選擇說話時使用的語言。"
         }
         return "首次使用部分語言時，Mac 會下載語音模型。"
     }
 
     private var speechModelSegmentedControl: some View {
-        let isBusy = controller.modelState.isBusy
+        let isBusy = controller.isAnyLocalModelBusy
         let cohereNeedsDownload = controller.modelState != .ready
+        let qwen3NeedsDownload = controller.qwen3ModelState != .ready
         let cantoneseActive = !controller.settings.locale.supportsCohere
 
         return HStack(spacing: 2) {
             if controller.osVersion.supportsAppleSpeechAndIntelligence {
                 modelSegmentButton(
-                    title: "Apple Speech",
+                    title: RecognizerPreference.appleSpeech.segmentTitle,
                     isSelected: controller.settings.recognizer == .appleSpeech,
                     prefixIcon: controller.settings.recognizer == .appleSpeech ? "checkmark" : nil,
-                    isDisabled: isBusy
+                    isDisabled: isBusy,
+                    helpText: "使用 macOS 內建 Apple Speech 即時辨識"
                 ) {
                     controller.selectRecognizer(.appleSpeech)
                 }
             }
 
             modelSegmentButton(
-                title: "Cohere Transcribe 2 Nano",
+                title: RecognizerPreference.cohereNanoQ8.segmentTitle,
                 isSelected: controller.settings.recognizer == .cohereNanoQ8,
                 prefixIcon: cohereNeedsDownload
                     ? "arrow.down.circle"
                     : (controller.settings.recognizer == .cohereNanoQ8 ? "checkmark" : nil),
                 isDisabled: isBusy || cantoneseActive,
-                helpText: cantoneseActive ? "Cohere 尚未支援廣東話（香港），請先切換辨識語言。" : nil
+                helpText: cantoneseActive
+                    ? "Cohere 尚未支援廣東話（香港），請改用 Qwen3-ASR 1.7B 或切換辨識語言。"
+                    : "Cohere Transcribe 2 Nano（輕量快速，約 \(AppMetadata.cohereDisplayRoundedMB)）"
             ) {
                 controller.selectRecognizer(.cohereNanoQ8)
+            }
+
+            modelSegmentButton(
+                title: RecognizerPreference.qwen3Asr17B.segmentTitle,
+                isSelected: controller.settings.recognizer == .qwen3Asr17B,
+                prefixIcon: qwen3NeedsDownload
+                    ? "arrow.down.circle"
+                    : (controller.settings.recognizer == .qwen3Asr17B ? "checkmark" : nil),
+                isDisabled: isBusy,
+                helpText: "Qwen3-ASR 1.7B（高準確度，支援中英日韓與廣東話，約 \(AppMetadata.qwen3Asr17BDisplaySize)）"
+            ) {
+                controller.selectRecognizer(.qwen3Asr17B)
             }
         }
         .padding(3)
@@ -597,8 +628,7 @@ struct VoiceInputView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                // Reserve steady horizontal alignment when checkmark appears so sibling width stays stable.
+            HStack(spacing: 4) {
                 if let prefixIcon {
                     Image(systemName: prefixIcon)
                         .font(.system(size: 11, weight: .semibold))
@@ -609,7 +639,7 @@ struct VoiceInputView: View {
                     .foregroundStyle(isSelected ? palette.ink : palette.caption)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 13)
+            .padding(.horizontal, 11)
             .frame(height: 28)
             .background(
                 Group {
@@ -631,7 +661,7 @@ struct VoiceInputView: View {
     private var languagePicker: some View {
         Menu {
             ForEach(DictationLocale.allCases) { loc in
-                let disabledByCohere = (controller.settings.recognizer == .cohereNanoQ8 && !loc.supportsCohere)
+                let disabledByModel = !loc.isSupported(by: controller.settings.recognizer)
                 Button {
                     controller.updateSettings { $0.locale = loc }
                 } label: {
@@ -639,10 +669,10 @@ struct VoiceInputView: View {
                         if controller.settings.locale == loc {
                             Image(systemName: "checkmark")
                         }
-                        Text(disabledByCohere ? "\(loc.displayName)（僅 Apple Speech）" : loc.displayName)
+                        Text(disabledByModel ? "\(loc.displayName)（Cohere 不支援）" : loc.displayName)
                     }
                 }
-                .disabled(disabledByCohere)
+                .disabled(disabledByModel)
             }
         } label: {
             HStack(spacing: 5) {

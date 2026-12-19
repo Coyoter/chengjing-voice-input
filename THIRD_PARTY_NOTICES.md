@@ -105,3 +105,14 @@ SOFTWARE.
 - 檔案：`cohere-transcribe-2.0-nano-Q8_0.gguf`（527,797,280 bytes，SHA-256：`2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89`）
 - 量化模型頁標示授權：Apache License 2.0（https://www.apache.org/licenses/LICENSE-2.0）
 - 說明：應用程式本身不含權重檔；使用者點選「下載模型」後始自 Hugging Face 取得並於本機校驗 SHA-256 後儲存於使用者目錄下。
+
+---
+
+## 5. Qwen3-ASR 1.7B（選用本機模型，使用者手動下載，不隨套件內附）
+
+- 原始模型：https://huggingface.co/Qwen/Qwen3-ASR-1.7B（Alibaba Qwen Team）
+- 量化權重：https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf
+- 固定 revision：`0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f`
+- 檔案：`Qwen3-ASR-1.7B-Q8_0.gguf`（2,185,030,624 bytes，SHA-256：`9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7`）
+- 授權：Apache License 2.0（https://www.apache.org/licenses/LICENSE-2.0）
+- 說明：應用程式本身不含權重檔；使用者點選「Qwen3-ASR 1.7B」後始自 Hugging Face 取得並於本機校驗 SHA-256 後儲存於使用者目錄下。

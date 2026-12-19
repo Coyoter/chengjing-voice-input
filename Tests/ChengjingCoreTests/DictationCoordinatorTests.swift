@@ -5,8 +5,14 @@ import XCTest
 final class FakeNanoWorker: NanoWorkerManaging, @unchecked Sendable {
     var nextResponse = NanoWorkerResponse(requestID: 1, status: .ok, text: "明天十點開會")
     var terminateCount = 0
+    var preparedModelURL: URL?
+    var preparedLanguageCode: String?
 
-    func prepareSession(modelURL: URL, languageCode: String) async throws -> String { "metal" }
+    func prepareSession(modelURL: URL, languageCode: String) async throws -> String {
+        preparedModelURL = modelURL
+        preparedLanguageCode = languageCode
+        return "metal"
+    }
     func transcribe(kind: NanoWorkerRequestKind, languageCode: String, samples: [Float], timeoutSeconds: TimeInterval) async throws -> NanoWorkerResponse {
         nextResponse
     }
@@ -424,5 +430,76 @@ final class DictationCoordinatorTests: XCTestCase {
         XCTAssertEqual(PromptLibrary.formalRule, origFormal)
         XCTAssertEqual(PromptLibrary.activeStyleRule(style: .custom, customRule: store.current.customRule), "保持最精簡句子。")
         XCTAssertNil(PromptLibrary.activeStyleRule(style: .custom, customRule: "   "))
+    }
+
+    func testQwen3Asr17BDescriptorAndLanguageCompatibility() {
+        let desc = AppMetadata.qwen3Asr17BModelDescriptor
+        XCTAssertEqual(desc.recognizer, .qwen3Asr17B)
+        XCTAssertEqual(desc.filename, "Qwen3-ASR-1.7B-Q8_0.gguf")
+        XCTAssertEqual(desc.expectedBytes, 2_185_030_624)
+        XCTAssertTrue(ModelStore.isTrustedDownloadURL(desc.downloadURL))
+        XCTAssertEqual(AppMetadata.formatDownloadProgress(written: 852_161_943, total: desc.expectedBytes), "0.85 / 2.19 GB")
+        XCTAssertEqual(AppMetadata.formatRequiredSize(desc.requiredFreeBytes), "2.25 GB")
+
+        // Qwen3-ASR 1.7B natively supports Cantonese (yue), while Cohere Nano does not.
+        XCTAssertEqual(DictationLocale.zhHK.localWorkerLanguageCode(for: .qwen3Asr17B), "yue")
+        XCTAssertNil(DictationLocale.zhHK.localWorkerLanguageCode(for: .cohereNanoQ8))
+        XCTAssertTrue(DictationLocale.zhHK.isSupported(by: .qwen3Asr17B))
+        XCTAssertFalse(DictationLocale.zhHK.isSupported(by: .cohereNanoQ8))
+
+        // On macOS 15, Qwen3-ASR 1.7B + Cantonese remains valid without fallback.
+        var settings = AppSettings(recognizer: .qwen3Asr17B, locale: .zhHK, polisher: .off)
+        let notices = settings.normalize(osVersion: OSVersionInfo(major: 15, minor: 4))
+        XCTAssertTrue(notices.isEmpty)
+        XCTAssertEqual(settings.recognizer, .qwen3Asr17B)
+        XCTAssertEqual(settings.locale, .zhHK)
+    }
+
+    @MainActor
+    func testQwen3Asr17BCantoneseTrialUsesQwen3ModelStoreAndYueHint() async throws {
+        let clock = SystemClock()
+        let settingsURL = FileManager.default.temporaryDirectory.appendingPathComponent("qwen3-trial-\(UUID().uuidString).json")
+        let settingsStore = SettingsStore(fileURL: settingsURL)
+        settingsStore.update {
+            $0.recognizer = .qwen3Asr17B
+            $0.locale = .zhHK
+        }
+        let cohereStore = try makeReadyModelStore()
+        let qwen3Store = try makeReadyModelStore()
+        let audio = FakeAudioCapture()
+        let worker = FakeNanoWorker()
+        worker.nextResponse = NanoWorkerResponse(requestID: 1, status: .ok, text: "今日天氣幾好")
+
+        let pbSnap = PasteboardSnapshot(changeCount: 1, isEmpty: true, rawEntries: [:])
+        let coord = DictationCoordinator(
+            settingsStore: settingsStore,
+            modelStore: cohereStore,
+            qwen3ModelStore: qwen3Store,
+            nanoWorker: worker,
+            appleSpeech: FakeAppleSpeech(),
+            audioCapture: audio,
+            targetProber: FakeTargetProber(),
+            textInjector: TextInjector(
+                prober: FakeTargetProber(),
+                pasteboard: FakePasteboardController(eligibility: .eligible(pbSnap), changeCount: 1),
+                poster: FakeEventPoster(),
+                clock: clock
+            ),
+            openRouterPolisher: DelayedPolisher(delayNs: 0, result: PolishResult(adoptedCandidate: false, text: "")),
+            applePolisher: DelayedPolisher(delayNs: 0, result: PolishResult(adoptedCandidate: false, text: "")),
+            recentTextStore: RecentTextStore(clock: clock),
+            clock: clock
+        )
+
+        coord.startTrialDictation()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(coord.uiState.phase, .listening)
+        XCTAssertEqual(coord.uiState.statusTitle, "聆聽中 · Qwen3-ASR 1.7B")
+        XCTAssertEqual(worker.preparedModelURL, qwen3Store.installedModelURL)
+        XCTAssertEqual(worker.preparedLanguageCode, "yue")
+
+        coord.completeTrial()
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(coord.uiState.trialFinalText, "今日天氣幾好")
     }
 }

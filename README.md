@@ -7,8 +7,9 @@
 ## 核心特色
 
 - **原生 SwiftUI + AppKit 設計**：固定 760 × 546 pt 冷灰深青桌面美學、原生深淺與跟隨系統主題、向量繪製深青光絲主視覺，以及不搶焦點、滑鼠穿透的底部聽寫浮窗。
-- **雙本機語音辨識引擎**：
-  - **Cohere Transcribe 2 Nano（Q8_0 GGUF）**：內建 `arm64` 靜態編譯推論輔助程式 `ChengjingNanoWorker`（固定 `transcribe.cpp` commit `fcdf11c`，內嵌 Metal 著色器），首次由使用者手動自 Hugging Face 下載並驗證 SHA-256 後即可全程離線辨識。
+- **三種本機語音辨識引擎**：
+  - **Cohere Transcribe 2 Nano（Q8_0 GGUF，約 528 MB）**：輕量快速，內建 `arm64` 靜態編譯推論輔助程式 `ChengjingNanoWorker`（固定 `transcribe.cpp` commit `fcdf11c`，內嵌 Metal GPU 加速），首次由使用者手動自 Hugging Face 下載並驗證 SHA-256 後即可全程離線辨識。
+  - **Qwen3-ASR 1.7B（Q8_0 GGUF，約 2.19 GB）**：高準確度多語系本機模型（Apache-2.0），共用同一個 Metal 推論輔助程式，支援繁中、簡中、英、日、韓與廣東話（`yue`），支援邊說邊出字與長音訊自動分段。
   - **Apple Speech（macOS 26+）**：採用弱連結 `SpeechAnalyzer` / `SpeechTranscriber` 原生本機引擎，相容 macOS 15.0 不崩潰，支援香港粵語（`yue-Hant-HK`）與即時串流更新。
 - **不搶焦點、不誤送**：
   - 實體修飾鍵雙擊偵測（單按 0–310 ms、間隔 0–360 ms、第二次放開觸發），不干擾 `⌘C` / `⌘V` / `⌘Tab` / `⌘Space`。
@@ -26,7 +27,7 @@
 
 - **硬體**：Apple Silicon（M1 / M2 / M3 / M4 系列 `arm64` Mac）
 - **作業系統**：
-  - **macOS 15.0+**：支援 Cohere Transcribe 2 Nano 本機辨識、關閉／OpenRouter 潤飾、輔助使用跨 App 控制。
+  - **macOS 15.0+**：支援 Cohere Transcribe 2 Nano 與 Qwen3-ASR 1.7B 本機辨識、關閉／OpenRouter 潤飾、輔助使用跨 App 控制。
   - **macOS 26.0+**：新增 Apple Speech 本機辨識與 Apple Intelligence 本機潤飾。
   - **macOS 27.3+**：新增「指定 App」細粒度跨 App 授權偵測與 Per-PID 事件監聽。
 
@@ -45,7 +46,7 @@
 需要 macOS（Apple Silicon）、Swift 6+ 工具鏈（Xcode 或相容 Command Line Tools）、CMake 3.16+ 與 Git：
 
 ```bash
-# 1. 執行全部自動化單元測試（45 項測試涵蓋手勢、校對防護、OpenRouter、模型驗證、寫入回讀與協調器）
+# 1. 執行全部自動化單元測試（47 項測試涵蓋手勢、校對防護、OpenRouter、模型驗證、寫入回讀與協調器）
 ./Scripts/run-tests.sh
 
 # 2. 完整建置 Release：編譯 ChengjingNanoWorker、產生 AppIcon.icns、組裝 .app、檢查 Mach-O 與弱連結、簽章並打包 ZIP + SHA-256

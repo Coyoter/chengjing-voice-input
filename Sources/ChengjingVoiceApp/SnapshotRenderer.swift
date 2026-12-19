@@ -118,6 +118,20 @@ enum SnapshotRenderer {
             c.capabilities = readyCaps
         }
 
+        // 03b Qwen3-ASR 1.7B Downloading
+        try renderMain(
+            filename: "12-qwen3-downloading-light.png",
+            outputDir: outputDir,
+            appearance: .light,
+            osVersion: OSVersionInfo(major: 27, minor: 4)
+        ) { c in
+            c.selectedTab = .voiceInput
+            c.modelState = .ready
+            c.qwen3ModelState = .downloading(writtenBytes: 852_161_943, totalBytes: 2_185_030_624)
+            c.pendingSwitchRecognizer = .qwen3Asr17B
+            c.capabilities = readyCaps
+        }
+
         // 04 Permissions Waiting
         try renderMain(
             filename: "04-permissions-waiting-light.png",

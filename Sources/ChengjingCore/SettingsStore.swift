@@ -47,14 +47,68 @@ public enum CommandSidePreference: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public struct LocalModelDescriptor: Equatable, Sendable {
+    public let recognizer: RecognizerPreference
+    public let displayName: String
+    public let shortName: String
+    public let filename: String
+    public let revision: String
+    public let downloadURL: URL
+    public let expectedBytes: Int64
+    public let expectedSHA256: String
+    public let requiredFreeBytes: Int64
+    public let displaySize: String
+    public let verifyingSizeText: String
+
+    public var fileURL: URL {
+        AppMetadata.modelsDirectory.appendingPathComponent(filename, isDirectory: false)
+    }
+
+    public init(
+        recognizer: RecognizerPreference,
+        displayName: String,
+        shortName: String,
+        filename: String,
+        revision: String,
+        downloadURL: URL,
+        expectedBytes: Int64,
+        expectedSHA256: String,
+        requiredFreeBytes: Int64,
+        displaySize: String,
+        verifyingSizeText: String
+    ) {
+        self.recognizer = recognizer
+        self.displayName = displayName
+        self.shortName = shortName
+        self.filename = filename
+        self.revision = revision
+        self.downloadURL = downloadURL
+        self.expectedBytes = expectedBytes
+        self.expectedSHA256 = expectedSHA256
+        self.requiredFreeBytes = requiredFreeBytes
+        self.displaySize = displaySize
+        self.verifyingSizeText = verifyingSizeText
+    }
+}
+
 public enum RecognizerPreference: String, Codable, CaseIterable, Sendable {
     case appleSpeech = "apple-speech"
     case cohereNanoQ8 = "cohere-nano-q8"
+    case qwen3Asr17B = "qwen3-asr-1.7b-q8"
 
     public var displayName: String {
         switch self {
         case .appleSpeech: return "Apple Speech"
         case .cohereNanoQ8: return "Cohere Transcribe 2 Nano"
+        case .qwen3Asr17B: return "Qwen3-ASR 1.7B"
+        }
+    }
+
+    public var segmentTitle: String {
+        switch self {
+        case .appleSpeech: return "Apple Speech"
+        case .cohereNanoQ8: return "Cohere Nano"
+        case .qwen3Asr17B: return "Qwen3-ASR 1.7B"
         }
     }
 
@@ -62,6 +116,16 @@ public enum RecognizerPreference: String, Codable, CaseIterable, Sendable {
         switch self {
         case .appleSpeech: return "Apple Speech"
         case .cohereNanoQ8: return "Cohere Nano"
+        case .qwen3Asr17B: return "Qwen3-ASR 1.7B"
+        }
+    }
+
+    public var isLocalGGUF: Bool {
+        switch self {
+        case .cohereNanoQ8, .qwen3Asr17B:
+            return true
+        case .appleSpeech:
+            return false
         }
     }
 }
@@ -95,6 +159,38 @@ public enum DictationLocale: String, Codable, CaseIterable, Sendable, Identifiab
         case .jaJP: return "ja"
         case .koKR: return "ko"
         case .zhHK: return nil
+        }
+    }
+
+    /// Qwen3-ASR 1.7B language hint (natively supports Cantonese yue as well as zh/en/ja/ko).
+    public var qwen3LanguageCode: String {
+        switch self {
+        case .zhTW, .zhCN: return "zh"
+        case .enUS: return "en"
+        case .jaJP: return "ja"
+        case .koKR: return "ko"
+        case .zhHK: return "yue"
+        }
+    }
+
+    /// Unified local GGUF worker language code for a given recognizer.
+    public func localWorkerLanguageCode(for recognizer: RecognizerPreference) -> String? {
+        switch recognizer {
+        case .cohereNanoQ8:
+            return cohereLanguageCode
+        case .qwen3Asr17B:
+            return qwen3LanguageCode
+        case .appleSpeech:
+            return nil
+        }
+    }
+
+    public func isSupported(by recognizer: RecognizerPreference) -> Bool {
+        switch recognizer {
+        case .appleSpeech, .qwen3Asr17B:
+            return true
+        case .cohereNanoQ8:
+            return supportsCohere
         }
     }
 
@@ -227,7 +323,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         if !osVersion.supportsAppleSpeechAndIntelligence {
             if recognizer == .appleSpeech {
                 recognizer = .cohereNanoQ8
-                notices.append("此 macOS 版本僅支援本機 Cohere 語音模型，已自動調整。")
+                notices.append("此 macOS 版本僅支援本機語音模型，已自動調整。")
             }
             if polisher == .appleIntelligence {
                 polisher = .off
