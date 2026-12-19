@@ -8,6 +8,8 @@ final class FakeTargetProber: TargetProbing, @unchecked Sendable {
     var readbackHandler: ((TargetSnapshot, UTF16Range?, Int) -> TargetReadbackSample)?
     var modifiersPressed: Bool = false
     var authorized: Bool = true
+    var axAtomicInsertResult: Bool = false
+    public private(set) var axAtomicInsertTexts: [String] = []
 
     private let lock = NSLock()
     private var focusIndex = 0
@@ -44,6 +46,11 @@ final class FakeTargetProber: TargetProbing, @unchecked Sendable {
         return TargetReadbackSample(checkState: .same(selection: nil), selection: nil, stringAtExpectedRange: nil, fullValue: nil)
     }
 
+    func insertTextAtomicallyViaAccessibility(_ text: String, into snapshot: TargetSnapshot) -> Bool {
+        axAtomicInsertTexts.append(text)
+        return axAtomicInsertResult
+    }
+
     func arePhysicalModifiersPressed() -> Bool { modifiersPressed }
     func isTargetStillAuthorized(bundleID: String) -> Bool { authorized }
 }
@@ -53,6 +60,7 @@ final class FakePasteboardController: PasteboardControlling, @unchecked Sendable
     var changeCount: Int
     var simulateUserCopyAfterWrite = false
     public private(set) var writeTemporaryCalls = 0
+    public private(set) var writeWithoutSnapshotCalls = 0
     public private(set) var restoreCalls = 0
     public private(set) var lastWrittenText: String?
     public private(set) var restoredSnapshot: PasteboardSnapshot?
@@ -76,6 +84,13 @@ final class FakePasteboardController: PasteboardControlling, @unchecked Sendable
         changeCount += 1
         let held = changeCount
         return held
+    }
+
+    func writePlainTextWithoutSnapshot(_ text: String) -> Int? {
+        writeWithoutSnapshotCalls += 1
+        lastWrittenText = text
+        changeCount += 1
+        return changeCount
     }
 
     func restoreIfStillHolding(_ snapshot: PasteboardSnapshot, heldChangeCount: Int) -> Bool {
@@ -200,27 +215,24 @@ final class TextInjectorTests: XCTestCase {
         XCTAssertEqual(pb.restoreCalls, 0, "Must never overwrite user's newer clipboard contents")
     }
 
-    // IN06 & IN07 & IN08: composite/oversized/timeout clipboard bypasses Path A -> Path B grapheme-safe batches without touching clipboard
-    func testIN06IN07IN08CompositeClipboardUsesGraphemeSafeDirectUnicode() async {
-        // Verify grapheme cluster safety with emoji ZWJ sequence (👨‍👩‍👧‍👦 = 11 UTF-16 code units)
-        let tricky = "你好👨‍👩‍👧‍👦測試\n第二行🎉"
-        let batches = TextInjector.splitGraphemeSafeUTF16Batches(tricky, maxUnitsPerBatch: 20)
-        XCTAssertNotNil(batches)
-        let reconstructed = batches!.map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
-        XCTAssertEqual(reconstructed, tricky)
-        for batch in batches! {
-            XCTAssertLessThanOrEqual(batch.count, 20)
-        }
+    // Tier 2: Un-snapshotable clipboard (e.g. 500 MB Office / screenshot) + native app supporting AX ->
+    // inserts atomically via kAXSelectedTextAttribute without touching clipboard or fragmenting text!
+    func testIN06IN07IN08CompositeClipboardUsesAtomicAXWhenSupportedWithoutTouchingClipboard() async {
+        // Confirm allowlist accepts lightweight browser/file-url UTIs and strictly rejects images/Office.
+        XCTAssertTrue(SystemPasteboardController.allowedPlainTextTypes.contains("public.html"))
+        XCTAssertTrue(SystemPasteboardController.allowedPlainTextTypes.contains("public.rtf"))
+        XCTAssertTrue(SystemPasteboardController.allowedPlainTextTypes.contains("public.file-url"))
+        XCTAssertTrue(SystemPasteboardController.allowedPlainTextTypes.contains("org.chromium.web-custom-data"))
+        XCTAssertFalse(SystemPasteboardController.allowedPlainTextTypes.contains("public.png"))
+        XCTAssertFalse(SystemPasteboardController.allowedPlainTextTypes.contains("public.tiff"))
+        XCTAssertFalse(SystemPasteboardController.allowedPlainTextTypes.contains("com.microsoft.ole.source"))
 
+        let tricky = "你好👨‍👩‍👧‍👦測試\n第二行🎉" + String(repeating: "長段落文字測試", count: 150)
         let clock = ManualClock()
         let snap = makeSnapshot(initialValue: "", selection: UTF16Range(location: 0, length: 0))
         let prober = FakeTargetProber()
         prober.defaultFocus = .same(selection: snap.initialSelection)
-        let endSel = UTF16Range(location: tricky.utf16.count, length: 0)
-        prober.readbackHandler = { _, _, _ in
-            clock.advance(seconds: 0.070)
-            return TargetReadbackSample(checkState: .same(selection: endSel), selection: endSel, stringAtExpectedRange: tricky, fullValue: tricky)
-        }
+        prober.axAtomicInsertResult = true
 
         let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "composite_or_non_plain_text"), changeCount: 20)
         let poster = FakeEventPoster()
@@ -228,10 +240,38 @@ final class TextInjectorTests: XCTestCase {
 
         let outcome = await injector.deliver(text: tricky, to: snap, submitReturn: false, isCancelled: { false })
         XCTAssertEqual(outcome, .insertedOnly)
-        XCTAssertEqual(pb.writeTemporaryCalls, 0, "Composite clipboard must never be touched")
+        XCTAssertEqual(prober.axAtomicInsertTexts, [tricky])
+        XCTAssertEqual(pb.writeTemporaryCalls, 0, "500 MB Office clipboard must stay completely untouched when AX succeeds")
+        XCTAssertEqual(pb.writeWithoutSnapshotCalls, 0)
         XCTAssertEqual(poster.commandVCount, 0)
-        XCTAssertGreaterThan(poster.unicodeBatches.count, 0)
+        XCTAssertEqual(poster.unicodeBatches.count, 0)
         XCTAssertEqual(poster.returnCount, 0)
+    }
+
+    // Tier 3: Un-snapshotable clipboard + Electron/Web app (AX unsupported) ->
+    // NEVER reads old clipboard, overwrites once and posts a SINGLE atomic ⌘V for 3,000+ chars!
+    func testUnsnapshotableClipboardOnElectronUsesSingleAtomicPasteForThousandsOfChars() async {
+        let clock = ManualClock()
+        let hugeSpeech = String(repeating: "這是上千字的語音輸入測試內容，必須一次貼上不能亂跳。", count: 120) // ~3,000 chars
+        let snap = makeSnapshot(initialValue: nil, selection: nil, role: "AXWebArea")
+        let prober = FakeTargetProber()
+        prober.defaultFocus = .same(selection: nil)
+        prober.axAtomicInsertResult = false
+
+        let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "composite_or_non_plain_text"), changeCount: 42)
+        let poster = FakeEventPoster()
+        let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: clock)
+
+        let outcome = await injector.deliver(text: hugeSpeech, to: snap, submitReturn: true, isCancelled: { false })
+        XCTAssertEqual(outcome, .insertedAndSubmitted)
+        XCTAssertEqual(pb.writeWithoutSnapshotCalls, 1)
+        XCTAssertEqual(pb.lastWrittenText, hugeSpeech)
+        XCTAssertEqual(poster.commandVCount, 1, "Must deliver all ~3,000 chars in ONE atomic Command+V")
+        XCTAssertEqual(poster.unicodeBatches.count, 0, "Must never fall back to fragile 20-char typing")
+        XCTAssertEqual(poster.returnCount, 1)
+
+        injector.flushPendingClipboardRestoresImmediately()
+        XCTAssertEqual(pb.restoreCalls, 0, "Must never attempt to restore an un-snapshotted heavy clipboard")
     }
 
     // Focus change right after paste (before Return) MUST refuse Return and preserve text
@@ -255,38 +295,35 @@ final class TextInjectorTests: XCTestCase {
         XCTAssertEqual(poster.returnCount, 0)
     }
 
-    // IN12: focus changes mid-batch in direct typing -> stops immediately, no remaining batches sent
+    // IN12: focus changes before atomic paste -> stops immediately, zero paste and zero Return
     func testIN12FocusChangeMidBatchStopsImmediately() async {
         let clock = ManualClock()
-        let longText = String(repeating: "測試文字", count: 15) // 60 UTF-16 -> 3 batches
+        let longText = String(repeating: "測試文字", count: 15)
         let snap = makeSnapshot(initialValue: "", selection: UTF16Range(location: 0, length: 0))
         let prober = FakeTargetProber()
-        // Pre-insert check (.same), batch 0 (.same), batch 1 reads readbackSample -> .changed!
+        // Pre-insert check (.same), pre-overwrite focus check (.changed!)
         prober.focusSequence = [
             .same(selection: snap.initialSelection),
-            .same(selection: snap.initialSelection)
+            .changed
         ]
-        prober.readbackHandler = { _, _, _ in
-            TargetReadbackSample(checkState: .changed, selection: nil, stringAtExpectedRange: nil, fullValue: nil)
-        }
 
         let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "composite"))
         let poster = FakeEventPoster()
         let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: clock)
 
         let outcome = await injector.deliver(text: longText, to: snap, submitReturn: true, isCancelled: { false })
-        XCTAssertEqual(outcome, .partialOrUnconfirmed(preservedText: longText))
-        XCTAssertEqual(poster.unicodeBatches.count, 1, "Must stop immediately when focus changes after first batch")
+        XCTAssertEqual(outcome, .focusChanged(preservedText: longText))
+        XCTAssertEqual(poster.commandVCount, 0)
+        XCTAssertEqual(poster.unicodeBatches.count, 0)
         XCTAssertEqual(poster.returnCount, 0)
     }
 
     func testLongDirectTypingWithAsyncCursorLagCompletesAllBatches() async {
         let clock = ManualClock()
-        let longText = String(repeating: "這是一段很長的語音輸入測試文字，", count: 5) // 85 UTF-16 -> 5 batches
+        let longText = String(repeating: "這是一段很長的語音輸入測試文字，", count: 5)
         let snap = makeSnapshot(initialValue: "", selection: UTF16Range(location: 0, length: 0))
         let prober = FakeTargetProber()
         prober.defaultFocus = .same(selection: snap.initialSelection)
-        // Simulate Electron returning lagging/drifting cursor positions while staying on the SAME element.
         prober.readbackHandler = { _, _, idx in
             let laggingSel = UTF16Range(location: idx * 7, length: 0)
             return TargetReadbackSample(checkState: .same(selection: laggingSel), selection: laggingSel, stringAtExpectedRange: nil, fullValue: nil)
@@ -298,8 +335,8 @@ final class TextInjectorTests: XCTestCase {
 
         let outcome = await injector.deliver(text: longText, to: snap, submitReturn: true, isCancelled: { false })
         XCTAssertEqual(outcome, .insertedAndSubmitted)
-        let reconstructed = poster.unicodeBatches.map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
-        XCTAssertEqual(reconstructed, longText)
+        XCTAssertEqual(poster.commandVCount, 1)
+        XCTAssertEqual(pb.lastWrittenText, longText)
         XCTAssertEqual(poster.returnCount, 1)
     }
 

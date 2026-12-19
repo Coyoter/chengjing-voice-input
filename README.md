@@ -14,7 +14,7 @@
 - **不搶焦點、不誤送**：
   - 實體修飾鍵雙擊偵測（單按 0–310 ms、間隔 0–360 ms、第二次放開觸發），不干擾 `⌘C` / `⌘V` / `⌘Tab` / `⌘Space`。
   - 雙結束模式：`Enter` 確認停留後送出（可關閉）、再次雙擊同側 `⌘` 只輸入文字、`Esc` 隨時取消。
-  - 鎖定原始目標 PID／視窗／欄位與選取範圍；支援純文字剪貼簿暫借（A 路，24 MB／180 ms 預算與 280 ms 版本驗證復原）與字素叢集安全直打分流（B 路，絕不破壞已複製的表格／圖片／檔案）。
+  - 鎖定原始目標 PID／視窗／欄位；採用三層原子輸入架構（輕量白名單剪貼簿快照＋一次 `⌘V`＋600 ms 還原、原生 App `kAXSelectedTextAttribute` 零觸碰剪貼簿原子寫入、Electron／網頁單次 `⌘V` 不中斷保底），絕不讀取 500 MB Office 或大型圖檔，千字長段落一次到位不亂跳。
   - 寫入後持續回讀至少 180 ms 確認文字穩定停留才發送單次 Return；焦點移位或文字消失立即停止並於記憶體保留最近文字 10 分鐘供手動複製。
 - **隱私優先的選用文字潤飾**：
   - 預設關閉潤飾；macOS 26+ 支援本機 **Apple Intelligence**（弱連結 `FoundationModels`）。
@@ -46,7 +46,7 @@
 需要 macOS（Apple Silicon）、Swift 6+ 工具鏈（Xcode 或相容 Command Line Tools）、CMake 3.16+ 與 Git：
 
 ```bash
-# 1. 執行全部自動化單元測試（50 項測試涵蓋手勢、校對防護、OpenRouter、模型驗證、寫入回讀與協調器）
+# 1. 執行全部自動化單元測試（51 項測試涵蓋手勢、校對防護、OpenRouter、模型驗證、寫入回讀與協調器）
 ./Scripts/run-tests.sh
 
 # 2. 完整建置 Release：編譯 ChengjingNanoWorker、產生 AppIcon.icns、組裝 .app、檢查 Mach-O 與弱連結、簽章並打包 ZIP + SHA-256

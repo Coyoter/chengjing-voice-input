@@ -100,8 +100,17 @@ public protocol TargetProbing: Sendable {
         for snapshot: TargetSnapshot,
         expectedRange: UTF16Range?
     ) async -> TargetReadbackSample
+    /// Attempts a single atomic insertion via macOS Accessibility (`kAXSelectedTextAttribute`)
+    /// without touching the system pasteboard. Returns `true` ONLY when insertion is confirmed.
+    func insertTextAtomicallyViaAccessibility(_ text: String, into snapshot: TargetSnapshot) -> Bool
     func arePhysicalModifiersPressed() -> Bool
     func isTargetStillAuthorized(bundleID: String) -> Bool
+}
+
+public extension TargetProbing {
+    func insertTextAtomicallyViaAccessibility(_ text: String, into snapshot: TargetSnapshot) -> Bool {
+        false
+    }
 }
 
 /// Wrapper giving AXUIElement Hashable/Equatable semantics via CFEqual / CFHash.
@@ -150,6 +159,36 @@ public final class SystemTargetProber: TargetProbing, @unchecked Sendable {
 
     public func isTargetStillAuthorized(bundleID: String) -> Bool {
         capabilityMonitor.isBundleAllowed(bundleID)
+    }
+
+    public func insertTextAtomicallyViaAccessibility(_ text: String, into snapshot: TargetSnapshot) -> Bool {
+        guard !text.isEmpty,
+              let element = snapshot.axElement,
+              let origVal = snapshot.initialValue else {
+            return false
+        }
+        // Restrict to native text controls where AXSelectedText is reliably backed by the text storage.
+        guard snapshot.role == "AXTextField" ||
+              snapshot.role == "AXTextArea" ||
+              snapshot.role == "AXComboBox" ||
+              snapshot.role == "AXSearchField" else {
+            return false
+        }
+        var isSettable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &isSettable) == .success,
+              isSettable.boolValue else {
+            return false
+        }
+        let status = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
+        guard status == .success else { return false }
+
+        // Confirm the value actually updated so apps that return .success without mutating text fall through to atomic ⌘V.
+        guard let afterVal = copyBoundedValue(element) else { return false }
+        if afterVal != origVal {
+            return true
+        }
+        // Replacing an already-selected span with identical text leaves full value unchanged.
+        return snapshot.initialSelectedText == text
     }
 
     public func arePhysicalModifiersPressed() -> Bool {
