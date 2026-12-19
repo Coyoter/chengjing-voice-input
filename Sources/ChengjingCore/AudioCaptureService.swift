@@ -2,6 +2,7 @@ import Foundation
 @preconcurrency import AVFoundation
 
 public enum AudioCaptureError: Error, Equatable, Sendable {
+    case microphonePermissionDenied
     case invalidHardwareFormat
     case converterCreationFailed
     case engineStartFailed(String)
@@ -21,8 +22,186 @@ public protocol AudioCapturing: Sendable {
     func snapshotFloat16kSamples() -> [Float]
 }
 
-/// Real-time microphone capture using AVAudioEngine with deterministic resampling,
-/// bounded memory buffer (~5 min max), RMS level smoothing, and route-change interruption (Spec §14).
+/// Downmixes arbitrary N-channel hardware audio (including macOS Aggregate Devices with 3–8+ channels
+/// where only 1–2 channels carry the active microphone) into a full-scale 1-channel Float32 buffer.
+/// Avoids macOS AVAudioConverter's default `channelMap = [-1]` (silent mute) on >2-channel inputs.
+public final class MultiChannelMonoDownmixer: @unchecked Sendable {
+    private var channelEnvelopes: [Float] = []
+    private let activeFloor: Float = 0.00025 // ~ -72 dB
+    private let activeRelativeRatio: Float = 0.22 // within ~13 dB of loudest channel
+
+    public init() {}
+
+    public func reset() {
+        channelEnvelopes.removeAll(keepingCapacity: false)
+    }
+
+    /// Downmixes `input` into a fresh 1-channel non-interleaved Float32 buffer at the same sample rate.
+    public func downmixToMono(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frameCount = Int(input.frameLength)
+        let chCount = Int(input.format.channelCount)
+        guard frameCount > 0, chCount > 0 else { return nil }
+
+        guard let monoFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: input.format.sampleRate,
+            channels: 1,
+            interleaved: false
+        ),
+        let output = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: AVAudioFrameCount(frameCount)),
+        let dst = output.floatChannelData?[0] else {
+            return nil
+        }
+        output.frameLength = AVAudioFrameCount(frameCount)
+
+        // Fast path: already 1-channel Float32
+        if chCount == 1, input.format.commonFormat == .pcmFormatFloat32, let src = input.floatChannelData?[0] {
+            dst.update(from: src, count: frameCount)
+            return output
+        }
+
+        // Extract per-channel Float32 view (supports non-interleaved Float32, interleaved Float32, Int16, Int32)
+        let channels = extractFloatChannels(from: input, frameCount: frameCount, channelCount: chCount)
+        guard channels.count == chCount else { return nil }
+
+        if chCount == 1 {
+            channels[0].withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    dst.update(from: base, count: frameCount)
+                }
+            }
+            return output
+        }
+
+        if channelEnvelopes.count != chCount {
+            channelEnvelopes = [Float](repeating: 0, count: chCount)
+        }
+
+        // Compute per-channel mean (DC offset) and AC RMS, updating fast-attack / slow-release energy envelope.
+        // Removing DC bias prevents a silent/unplugged sub-device channel with constant voltage offset from
+        // hijacking active-channel selection or biasing speech energy.
+        var channelMeans = [Float](repeating: 0, count: chCount)
+        var maxEnv: Float = 0
+        for c in 0..<chCount {
+            let arr = channels[c]
+            var sum: Float = 0
+            for i in 0..<frameCount {
+                sum += arr[i]
+            }
+            let mean = sum / Float(frameCount)
+            channelMeans[c] = mean
+
+            var sumSq: Float = 0
+            for i in 0..<frameCount {
+                let s = arr[i] - mean
+                sumSq += s * s
+            }
+            let rms = sqrtf(sumSq / Float(frameCount))
+            let prev = channelEnvelopes[c]
+            let next = rms > prev ? (prev * 0.45 + rms * 0.55) : (prev * 0.96 + rms * 0.04)
+            channelEnvelopes[c] = next
+            if next > maxEnv { maxEnv = next }
+        }
+
+        // Select active channels carrying voice/signal so silent channels in an Aggregate Device
+        // neither dilute signal gain nor add noise.
+        var activeIndices: [Int] = []
+        activeIndices.reserveCapacity(chCount)
+        if maxEnv >= activeFloor {
+            let threshold = max(activeFloor, maxEnv * activeRelativeRatio)
+            for c in 0..<chCount where channelEnvelopes[c] >= threshold {
+                activeIndices.append(c)
+            }
+        }
+        if activeIndices.isEmpty {
+            // All channels currently quiet: average all channels cleanly.
+            activeIndices = Array(0..<chCount)
+        }
+
+        let invCount: Float = 1.0 / Float(activeIndices.count)
+        if activeIndices.count == 1 {
+            let idx = activeIndices[0]
+            let mean = channelMeans[idx]
+            channels[idx].withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    for i in 0..<frameCount {
+                        dst[i] = max(-1.0, min(1.0, base[i] - mean))
+                    }
+                }
+            }
+        } else {
+            for i in 0..<frameCount {
+                var sum: Float = 0
+                for c in activeIndices {
+                    sum += channels[c][i] - channelMeans[c]
+                }
+                dst[i] = max(-1.0, min(1.0, sum * invCount))
+            }
+        }
+
+        return output
+    }
+
+    private func extractFloatChannels(from buffer: AVAudioPCMBuffer, frameCount: Int, channelCount: Int) -> [[Float]] {
+        let fmt = buffer.format
+        switch fmt.commonFormat {
+        case .pcmFormatFloat32:
+            if !fmt.isInterleaved, let ptrs = buffer.floatChannelData {
+                return (0..<channelCount).map { c in
+                    Array(UnsafeBufferPointer(start: ptrs[c], count: frameCount))
+                }
+            } else if fmt.isInterleaved, let interleaved = buffer.floatChannelData?[0] {
+                var result = Array(repeating: [Float](repeating: 0, count: frameCount), count: channelCount)
+                for i in 0..<frameCount {
+                    for c in 0..<channelCount {
+                        result[c][i] = interleaved[i * channelCount + c]
+                    }
+                }
+                return result
+            }
+
+        case .pcmFormatInt16:
+            let scale: Float = 1.0 / 32768.0
+            if !fmt.isInterleaved, let ptrs = buffer.int16ChannelData {
+                return (0..<channelCount).map { c in
+                    (0..<frameCount).map { Float(ptrs[c][$0]) * scale }
+                }
+            } else if fmt.isInterleaved, let interleaved = buffer.int16ChannelData?[0] {
+                var result = Array(repeating: [Float](repeating: 0, count: frameCount), count: channelCount)
+                for i in 0..<frameCount {
+                    for c in 0..<channelCount {
+                        result[c][i] = Float(interleaved[i * channelCount + c]) * scale
+                    }
+                }
+                return result
+            }
+
+        case .pcmFormatInt32:
+            let scale: Float = 1.0 / 2147483648.0
+            if !fmt.isInterleaved, let ptrs = buffer.int32ChannelData {
+                return (0..<channelCount).map { c in
+                    (0..<frameCount).map { Float(ptrs[c][$0]) * scale }
+                }
+            } else if fmt.isInterleaved, let interleaved = buffer.int32ChannelData?[0] {
+                var result = Array(repeating: [Float](repeating: 0, count: frameCount), count: channelCount)
+                for i in 0..<frameCount {
+                    for c in 0..<channelCount {
+                        result[c][i] = Float(interleaved[i * channelCount + c]) * scale
+                    }
+                }
+                return result
+            }
+
+        default:
+            break
+        }
+        return []
+    }
+}
+
+/// Real-time microphone capture using AVAudioEngine with multi-channel Aggregate Device downmix,
+/// deterministic 1ch->1ch resampling, bounded memory buffer (~5 min max), RMS level smoothing,
+/// and route-change interruption (Spec §14).
 public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
     public static let cohereSampleRate: Double = 16_000.0
     public static let maxRecordedSamples: Int = 305 * 16_000 // 305s @ 16kHz (~19.5 MB)
@@ -39,6 +218,7 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let downmixer = MultiChannelMonoDownmixer()
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
     private var isRunning = false
@@ -61,6 +241,10 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
     ) throws {
         stop()
 
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            throw AudioCaptureError.microphonePermissionDenied
+        }
+
         let audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
         let hwFormat = inputNode.outputFormat(forBus: 0)
@@ -69,12 +253,24 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
             throw AudioCaptureError.invalidHardwareFormat
         }
 
-        let needsConversion = hwFormat != targetFormat
+        // Always downmix N-channel hardware audio (e.g. 4ch Aggregate Device) to 1ch Float32 at hwFormat.sampleRate
+        // BEFORE handing it to AVAudioConverter so channelMap is guaranteed [0] and never [-1] (muted).
+        guard let monoHwFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: hwFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            throw AudioCaptureError.invalidHardwareFormat
+        }
+
+        let needsConversion = monoHwFormat != targetFormat
         var converter: AVAudioConverter?
         if needsConversion {
-            guard let conv = AVAudioConverter(from: hwFormat, to: targetFormat) else {
+            guard let conv = AVAudioConverter(from: monoHwFormat, to: targetFormat) else {
                 throw AudioCaptureError.converterCreationFailed
             }
+            conv.channelMap = Array(repeating: NSNumber(value: 0), count: Int(targetFormat.channelCount))
             converter = conv
         }
 
@@ -87,6 +283,7 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
         if collectFloat16k {
             recordedSamples.reserveCapacity(16_000 * 30)
         }
+        downmixer.reset()
         smoothedLevel = 0
         lastLevelEmitUptime = 0
         onErrorCallback = onError
@@ -94,24 +291,11 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
         engine = audioEngine
         lock.unlock()
 
-        // Observe route changes / Bluetooth disconnects.
-        let observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: audioEngine,
-            queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.handleRouteChange()
-        }
-        lock.lock()
-        configObserver = observer
-        lock.unlock()
-
         inputNode.installTap(onBus: 0, bufferSize: Self.tapBufferFrames, format: hwFormat) { [weak self] buffer, _ in
             guard let self else { return }
             self.processTapBuffer(
                 buffer,
-                hwFormat: hwFormat,
+                monoHwFormat: monoHwFormat,
                 targetFormat: targetFormat,
                 converter: converter,
                 collectFloat16k: collectFloat16k,
@@ -127,6 +311,23 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
             stop()
             throw AudioCaptureError.engineStartFailed(error.localizedDescription)
         }
+
+        // Observe route changes / Bluetooth disconnects ONLY after engine has cleanly started.
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.handleRouteChange()
+        }
+        lock.lock()
+        if isRunning {
+            configObserver = observer
+        } else {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        lock.unlock()
     }
 
     public func stop() {
@@ -198,7 +399,7 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
 
     private func processTapBuffer(
         _ buffer: AVAudioPCMBuffer,
-        hwFormat: AVAudioFormat,
+        monoHwFormat: AVAudioFormat,
         targetFormat: AVAudioFormat,
         converter: AVAudioConverter?,
         collectFloat16k: Bool,
@@ -212,8 +413,13 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
         }
         lock.unlock()
 
-        // Compute RMS on incoming hardware channel 0.
-        let rms = computeRMS(buffer: buffer)
+        // 1. Downmix all active channels (1ch, 2ch, or N-ch Aggregate Device) into mono Float32.
+        guard let monoBuffer = downmixer.downmixToMono(buffer) else {
+            return
+        }
+
+        // 2. Compute RMS on the active-channel mono mix so waveform animates for ANY sub-device channel!
+        let rms = computeMonoRMS(buffer: monoBuffer)
         let now = ProcessInfo.processInfo.systemUptime
         var levelToEmit: Float?
 
@@ -230,10 +436,11 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
             onLevel(levelToEmit)
         }
 
+        // 3. Resample 1ch -> 1ch into targetFormat (16kHz Float32 for Cohere or SpeechAnalyzer format).
         let outBuffer: AVAudioPCMBuffer
         if let converter {
-            let ratio = targetFormat.sampleRate / hwFormat.sampleRate
-            let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 64
+            let ratio = targetFormat.sampleRate / monoHwFormat.sampleRate
+            let capacity = AVAudioFrameCount(ceil(Double(monoBuffer.frameLength) * ratio)) + 64
             guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
                 triggerError(.conversionFailed)
                 return
@@ -248,7 +455,7 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
                 }
                 provided = true
                 outStatus.pointee = .haveData
-                return buffer
+                return monoBuffer
             }
 
             if status == .error || conversionError != nil {
@@ -258,7 +465,7 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
             guard converted.frameLength > 0 else { return }
             outBuffer = converted
         } else {
-            outBuffer = buffer
+            outBuffer = monoBuffer
         }
 
         if collectFloat16k, let channelData = outBuffer.floatChannelData?[0] {
@@ -284,17 +491,14 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
         callback?(error)
     }
 
-    private func computeRMS(buffer: AVAudioPCMBuffer) -> Float {
+    private func computeMonoRMS(buffer: AVAudioPCMBuffer) -> Float {
         let count = Int(buffer.frameLength)
-        guard count > 0 else { return 0 }
-        if let floats = buffer.floatChannelData?[0] {
-            var sumSq: Float = 0
-            for i in 0..<count {
-                let s = floats[i]
-                sumSq += s * s
-            }
-            return sqrtf(sumSq / Float(count))
+        guard count > 0, let floats = buffer.floatChannelData?[0] else { return 0 }
+        var sumSq: Float = 0
+        for i in 0..<count {
+            let s = floats[i]
+            sumSq += s * s
         }
-        return 0
+        return sqrtf(sumSq / Float(count))
     }
 }

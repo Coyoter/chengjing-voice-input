@@ -1,5 +1,14 @@
 # 變更紀錄（Changelog）
 
+## v1.0.1（Build 2）— 2026-12-19
+
+### 音訊收音與即時預覽修復
+- **完整支援 macOS 聚集裝置（Aggregate Device）與多聲道錄音介面**：新增 `MultiChannelMonoDownmixer`，將任意 N 聲道硬體輸入（如 4 聲道離散聚集裝置）先依各聲道即時能量包絡混音為滿刻度單聲道 Float32，再交由 1ch→1ch `AVAudioConverter`（強制 `channelMap = [0]`）重取樣；徹底解決 macOS `AVAudioConverter` 對 >2 聲道離散輸入預設 `channelMap = [-1]`（全靜音）以及僅讀取第 0 聲道導致波形與辨識收不到聲音的問題。
+- **Cohere Nano 說話同步即時顯示文字**：將分段預覽週期由 1.55 秒優化為首筆 0.45 秒、後續每 0.55 秒單執行緒非堆積更新（實機 Metal 單次推論約 35–97 ms），開口後即同步浮現文字。
+- **修復按 Enter 結束時中斷預覽誤殺推論輔助程式**：`NanoWorkerClient` 僅於 `.final` 取消或明確中止回合時結束子程序，避免預覽中按 Enter 時提前關閉 `ChengjingNanoWorker` 導致完整辨識失敗。
+- **移除未使用聲道的直流偏移**：降混前扣除各聲道平均值，避免聚集裝置中未接麥克風的子裝置以固定偏壓搶走「主要聲道」判定。
+- **明確提示未授權麥克風**：`AudioCaptureService` 啟動前明確檢查系統麥克風授權，不再讓系統於未授權時靜默送出全零音訊。
+
 ## v1.0.0（Build 1）— 2026-12-19
 
 ### 首次正式版本

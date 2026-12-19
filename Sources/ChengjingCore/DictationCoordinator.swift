@@ -64,7 +64,8 @@ public final class DictationCoordinator {
     public static let applePolishTimeoutSeconds: TimeInterval = 21.0
     public static let insertingTimeoutSeconds: TimeInterval = 10.0
     public static let noticeAutoHideSeconds: TimeInterval = 4.8
-    public static let coherePreviewIntervalSeconds: TimeInterval = 1.55
+    public static let cohereFirstPreviewDelaySeconds: TimeInterval = 0.45
+    public static let coherePreviewIntervalSeconds: TimeInterval = 0.55
     public static let coherePreviewMaxWindowSamples: Int = 16 * 16_000
 
     private let settingsStore: SettingsStore
@@ -391,6 +392,11 @@ public final class DictationCoordinator {
                     }
                 }
             )
+        } catch AudioCaptureError.microphonePermissionDenied {
+            guard isStillActive(roundID: roundID, expectedPhase: .preparing) else { return }
+            invalidateCurrentRoundResources()
+            showNotice(message: "尚未允許麥克風權限，請至「使用權限」開啟。", preservedText: nil)
+            return
         } catch {
             guard isStillActive(roundID: roundID, expectedPhase: .preparing) else { return }
             invalidateCurrentRoundResources()
@@ -797,13 +803,20 @@ public final class DictationCoordinator {
         guard let langCode = settings.locale.cohereLanguageCode else { return }
 
         previewTask = Task { [weak self] in
+            var isFirstTick = true
+            var lastDecodedSampleCount = 0
             while !Task.isCancelled {
                 guard let self else { return }
-                try? await self.clock.sleep(nanoseconds: UInt64(Self.coherePreviewIntervalSeconds * 1_000_000_000))
-                guard self.isStillActive(roundID: roundID, expectedPhase: .listening) else { return }
+                let delaySec = isFirstTick ? Self.cohereFirstPreviewDelaySeconds : Self.coherePreviewIntervalSeconds
+                isFirstTick = false
+                try? await self.clock.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+                guard !Task.isCancelled, self.isStillActive(roundID: roundID, expectedPhase: .listening) else { return }
                 if self.isPreviewInFlight { continue }
 
                 let allSamples = self.audioCapture.snapshotFloat16kSamples()
+                // Skip redundant decode if fewer than 0.15s of new audio arrived since last preview.
+                if allSamples.count - lastDecodedSampleCount < 2_400 { continue }
+
                 let windowSlice: ArraySlice<Float>
                 if allSamples.count > Self.coherePreviewMaxWindowSamples {
                     windowSlice = allSamples[(allSamples.count - Self.coherePreviewMaxWindowSamples)...]
@@ -813,6 +826,7 @@ public final class DictationCoordinator {
                 guard AudioCaptureService.hasPreviewSpeechEnergy(windowSlice) else { continue }
 
                 self.isPreviewInFlight = true
+                lastDecodedSampleCount = allSamples.count
                 let windowArray = Array(windowSlice)
                 do {
                     let resp = try await self.nanoWorker.transcribe(
@@ -822,7 +836,7 @@ public final class DictationCoordinator {
                         timeoutSeconds: 8.0
                     )
                     self.isPreviewInFlight = false
-                    guard self.isStillActive(roundID: roundID, expectedPhase: .listening) else { return }
+                    guard !Task.isCancelled, self.isStillActive(roundID: roundID, expectedPhase: .listening) else { return }
                     if resp.status == .ok || resp.status == .truncated {
                         let normalized = TranscriptNormalizer.normalize(resp.text, locale: settings.locale)
                         if !normalized.isEmpty {

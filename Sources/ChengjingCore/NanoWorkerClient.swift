@@ -251,6 +251,7 @@ public actor NanoWorkerClient: NanoWorkerManaging {
             samples: samples
         )
 
+        let shouldTerminateOnCancel = (kind == .final)
         return try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: NanoWorkerResponse.self) { group in
                 group.addTask { [ioQueue] in
@@ -273,7 +274,11 @@ public actor NanoWorkerClient: NanoWorkerManaging {
                 return first
             }
         } onCancel: {
-            Task { await self.terminateSession() }
+            // Never kill the warm worker process when a preview loop cancels upon Enter/finish;
+            // the serial ioQueue lets any ~40ms in-flight preview drain cleanly before `.final` runs!
+            if shouldTerminateOnCancel {
+                Task { await self.terminateSession() }
+            }
         }
     }
 
