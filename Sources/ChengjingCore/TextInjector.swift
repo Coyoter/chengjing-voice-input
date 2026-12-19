@@ -470,8 +470,13 @@ public final class TextInjector: @unchecked Sendable {
             if let stableFullValue, let finalFull = finalSample.fullValue, finalFull != stableFullValue {
                 return .partialOrUnconfirmed(preservedText: text)
             }
-            guard classifySample(finalSample, insertedText: text, snapshot: snapshot) == .present else {
-                return .textDisappeared(preservedText: text)
+            // Allow unobservable Electron/Web targets (no AXValue & no AXStringForRange before or after)
+            // when focus stayed strictly identical across the entire verification window.
+            let isUnobservableTarget = (snapshot.initialValue == nil && finalSample.fullValue == nil && finalSample.stringAtExpectedRange == nil)
+            if !isUnobservableTarget {
+                guard classifySample(finalSample, insertedText: text, snapshot: snapshot) == .present else {
+                    return .textDisappeared(preservedText: text)
+                }
             }
 
             // Single-use Return post to exact target PID.
@@ -585,6 +590,7 @@ public final class TextInjector: @unchecked Sendable {
         var everObservedPresent = false
         var sawOnlyOriginal = true
         var sawAnySample = false
+        var sawAnyObservableText = (snapshot.initialValue != nil)
         var lastStableSelection: UTF16Range?
         var lastStableFullValue: String?
 
@@ -608,6 +614,9 @@ public final class TextInjector: @unchecked Sendable {
             }
 
             sawAnySample = true
+            if sample.fullValue != nil || sample.stringAtExpectedRange != nil {
+                sawAnyObservableText = true
+            }
             let classification = classifySample(sample, insertedText: text, snapshot: snapshot)
             let now = clock.monotonicSeconds()
 
@@ -644,6 +653,12 @@ public final class TextInjector: @unchecked Sendable {
         if sawAnySample && sawOnlyOriginal {
             return .notReceived
         }
+        // Electron / custom Web editors may expose no AXValue or AXStringForRange at all.
+        // If focus stayed strictly identical (same PID, window, element) for every sample,
+        // treat the delivery as confirmed rather than blocking with an unconfirmed warning.
+        if sawAnySample && !sawAnyObservableText {
+            return .confirmed(selection: nil, fullValue: nil)
+        }
         return .unconfirmed
     }
 
@@ -679,7 +694,8 @@ public final class TextInjector: @unchecked Sendable {
                 if let origVal = snapshot.initialValue, let currVal = sample.fullValue, origVal == currVal {
                     return .stillOriginal
                 }
-                return .unknown
+                // Fall through to Case 2 (full-value diff) instead of failing immediately,
+                // because Electron / Chromium rich-text editors often report shifted UTF-16 ranges.
             }
         }
 
@@ -725,8 +741,10 @@ public final class TextInjector: @unchecked Sendable {
 
         // Without original selection -> removing one contiguous occurrence of inserted text from currNorm
         // must yield exact origNorm (Spec §18.3.3: matching suffix or similar length does NOT count!).
+        // Also tolerate a single auto-inserted separating space/newline around the pasted span.
         if Self.removingSingleContiguousOccurrence(of: insertedRawNorm, from: currNorm, yields: origNorm) ||
-           Self.removingSingleContiguousOccurrence(of: insertedTrimNorm, from: currNorm, yields: origNorm) {
+           Self.removingSingleContiguousOccurrence(of: insertedTrimNorm, from: currNorm, yields: origNorm) ||
+           Self.removingSingleContiguousOccurrenceIgnoringEdgeSpace(of: insertedTrimNorm, from: currNorm, yields: origNorm) {
             return .present
         }
 
@@ -739,6 +757,7 @@ public final class TextInjector: @unchecked Sendable {
             .replacingOccurrences(of: "\r", with: "\n")
             .replacingOccurrences(of: "\u{00A0}", with: " ")
             .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
     }
 
     public static func normalizeWebValue(_ text: String) -> String {
@@ -753,6 +772,32 @@ public final class TextInjector: @unchecked Sendable {
             var candidate = haystack
             candidate.removeSubrange(range)
             if candidate == expected {
+                return true
+            }
+            searchStart = haystack.index(after: range.lowerBound)
+            if searchStart >= haystack.endIndex { break }
+        }
+        return false
+    }
+
+    /// Tolerates one editor-inserted space/newline right before or after `needle`, while still requiring
+    /// the entire `needle` to appear contiguously and the remaining text to match `expected` exactly.
+    public static func removingSingleContiguousOccurrenceIgnoringEdgeSpace(of needle: String, from haystack: String, yields expected: String) -> Bool {
+        guard !needle.isEmpty, haystack.count >= needle.count else { return false }
+        var searchStart = haystack.startIndex
+        while let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            let prefix = String(haystack[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffix = String(haystack[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let joined: String
+            if prefix.isEmpty {
+                joined = suffix
+            } else if suffix.isEmpty {
+                joined = prefix
+            } else {
+                joined = prefix + " " + suffix
+            }
+            let expectedTrimmed = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+            if joined == expectedTrimmed || (prefix + suffix) == expectedTrimmed {
                 return true
             }
             searchStart = haystack.index(after: range.lowerBound)

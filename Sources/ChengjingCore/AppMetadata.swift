@@ -4,8 +4,8 @@ public enum AppMetadata {
     public static let displayName = "澄境語音輸入法"
     public static let internalName = "ChengjingVoice"
     public static let defaultBundleIdentifier = "local.chengjing.voiceinput"
-    public static let version = "1.1.1"
-    public static let build = "4"
+    public static let version = "1.1.2"
+    public static let build = "5"
     public static let currentCloudConsentVersion = 1
 
     /// Unique 64-bit tag attached to CGEventSource.userData on self-posted events.

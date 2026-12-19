@@ -333,4 +333,51 @@ final class TextInjectorTests: XCTestCase {
         store.clear()
         XCTAssertNil(store.current)
     }
+
+    func testElectronRangeMismatchFallsBackToFullValueDiff() async {
+        let clock = ManualClock()
+        let snap = makeSnapshot(initialValue: "你好", selection: UTF16Range(location: 2, length: 0), role: "AXTextArea")
+        let prober = FakeTargetProber()
+        prober.defaultFocus = .same(selection: snap.initialSelection)
+        let text = "測試一下"
+        // Simulate Chromium/Electron returning a shifted cursor offset and mismatched range string,
+        // while the observable full value clearly contains the exact inserted text with a separating space.
+        let shiftedSel = UTF16Range(location: 99, length: 0)
+        prober.readbackHandler = { _, _, _ in
+            clock.advance(seconds: 0.070)
+            return TargetReadbackSample(
+                checkState: .same(selection: shiftedSel),
+                selection: shiftedSel,
+                stringAtExpectedRange: "錯位",
+                fullValue: "你好 測試一下"
+            )
+        }
+
+        let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "test"))
+        let poster = FakeEventPoster()
+        let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: clock)
+
+        let outcome = await injector.deliver(text: text, to: snap, submitReturn: true, isCancelled: { false })
+        XCTAssertEqual(outcome, .insertedAndSubmitted)
+        XCTAssertEqual(poster.returnCount, 1)
+    }
+
+    func testUnobservableElectronEditorSubmitsWhenFocusStaysIdentical() async {
+        let clock = ManualClock()
+        let snap = makeSnapshot(initialValue: nil, selection: nil, role: "AXWebArea")
+        let prober = FakeTargetProber()
+        prober.defaultFocus = .same(selection: nil)
+        prober.readbackHandler = { _, _, _ in
+            clock.advance(seconds: 0.070)
+            return TargetReadbackSample(checkState: .same(selection: nil), selection: nil, stringAtExpectedRange: nil, fullValue: nil)
+        }
+
+        let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "test"))
+        let poster = FakeEventPoster()
+        let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: clock)
+
+        let outcome = await injector.deliver(text: "測試一下", to: snap, submitReturn: true, isCancelled: { false })
+        XCTAssertEqual(outcome, .insertedAndSubmitted)
+        XCTAssertEqual(poster.returnCount, 1)
+    }
 }
