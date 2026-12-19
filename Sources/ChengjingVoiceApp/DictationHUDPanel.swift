@@ -3,7 +3,8 @@ import AppKit
 import ChengjingCore
 
 /// Non-activating, borderless transparent NSPanel for the dictation HUD (Spec §08).
-/// Never becomes key/main, never steals focus, passes through mouse events except the notice Copy button.
+/// Always floats above regular, floating, Dock, pop-up menu, and full-screen app windows,
+/// never becomes key/main, never steals focus, and passes through mouse events except the notice Copy button.
 @MainActor
 public final class DictationHUDPanelController {
     private final class NonActivatingHUDPanel: NSPanel {
@@ -15,6 +16,8 @@ public final class DictationHUDPanelController {
     private let hostingView: NSHostingView<DictationHUDRootView>
     private weak var controller: AppController?
     private var lockedScreenID: CGDirectDisplayID?
+    private var lastOrderedPhase: GestureSessionPhase?
+    private var spaceObserver: NSObjectProtocol?
 
     public init(controller: AppController) {
         self.controller = controller
@@ -27,10 +30,16 @@ public final class DictationHUDPanelController {
             backing: .buffered,
             defer: false
         )
+        p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
+        p.worksWhenModal = true
+        p.canHide = false
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false // Inner card draws its own shadow (Spec §08).
-        p.level = .statusBar
+        // Set level AFTER isFloatingPanel so AppKit does not reset it back to .floating.
+        // Using .screenSaver keeps the HUD above normal, floating, Dock, menu, and full-screen windows.
+        p.level = .screenSaver
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         p.isRestorable = false
         p.hidesOnDeactivate = false
@@ -38,6 +47,23 @@ public final class DictationHUDPanelController {
         p.contentView = hostingView
 
         self.panel = p
+
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let phase = self.lastOrderedPhase, phase != .idle else { return }
+                self.bringToFrontRegardless()
+            }
+        }
+    }
+
+    deinit {
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+        }
     }
 
     public func applyAppearance(_ pref: AppearancePreference) {
@@ -47,6 +73,7 @@ public final class DictationHUDPanelController {
     public func update(for state: DictationUIState) {
         // Trial dictation displays solely inside the Main Window Hero, never the external HUD.
         guard !state.isTrial else {
+            lastOrderedPhase = nil
             hide()
             return
         }
@@ -54,24 +81,34 @@ public final class DictationHUDPanelController {
         switch state.phase {
         case .idle:
             lockedScreenID = nil
+            lastOrderedPhase = nil
             hide()
 
         case .preparing, .listening, .finishing, .polishing, .inserting:
             panel.ignoresMouseEvents = true
+            let phaseChanged = (lastOrderedPhase != state.phase)
+            lastOrderedPhase = state.phase
             positionPanel(recomputeScreenIfMissing: true)
-            if !panel.isVisible {
-                panel.orderFrontRegardless()
+            if phaseChanged || !panel.isVisible || !panel.isOnActiveSpace {
+                bringToFrontRegardless()
             }
 
         case .notice:
             // Only clickable when preserved text exposes the Copy button; never activates the app (Spec §08).
             let hasCopyableText = !(state.noticePreservedText ?? "").isEmpty
             panel.ignoresMouseEvents = !hasCopyableText
+            let phaseChanged = (lastOrderedPhase != state.phase)
+            lastOrderedPhase = state.phase
             positionPanel(recomputeScreenIfMissing: true)
-            if !panel.isVisible {
-                panel.orderFrontRegardless()
+            if phaseChanged || !panel.isVisible || !panel.isOnActiveSpace {
+                bringToFrontRegardless()
             }
         }
+    }
+
+    private func bringToFrontRegardless() {
+        panel.level = .screenSaver
+        panel.orderFrontRegardless()
     }
 
     public func hide() {

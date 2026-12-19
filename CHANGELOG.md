@@ -1,5 +1,10 @@
 # 變更紀錄（Changelog）
 
+## v1.1.1（Build 4）— 2026-12-19
+
+### 修復聽寫浮窗未置頂問題
+- **提升聽寫浮窗層級並鎖定顯示於畫面最前方**：將 `DictationHUDPanel` 視窗層級由 `statusBar`（25）提升至 `screenSaver`（1000），停用系統自動隱藏（`canHide = false`），並於每次階段切換、跨 Space 切換或視窗未在目前 Space 時主動呼叫 `orderFrontRegardless()`（仍維持不搶焦點、預設滑鼠穿透）。
+
 ## v1.1.0（Build 3）— 2026-12-19
 
 ### 新增 Qwen3-ASR 1.7B 本機語音模型
