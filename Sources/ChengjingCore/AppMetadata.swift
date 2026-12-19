@@ -1,0 +1,103 @@
+import Foundation
+
+public enum AppMetadata {
+    public static let displayName = "澄境語音輸入法"
+    public static let internalName = "ChengjingVoice"
+    public static let defaultBundleIdentifier = "local.chengjing.voiceinput"
+    public static let version = "1.0.0"
+    public static let build = "1"
+    public static let currentCloudConsentVersion = 1
+
+    /// Unique 64-bit tag attached to CGEventSource.userData on self-posted events.
+    public static let selfEventMarker: Int64 = 0x434A_564F_4943_4531
+
+    // Pinned Cohere Transcribe 2 Nano Q8_0 GGUF artifact (Spec §13)
+    public static let cohereModelFilename = "cohere-transcribe-2.0-nano-Q8_0.gguf"
+    public static let cohereModelRevision = "e964315c3683c5c767418452ccce0819f455ac11"
+    public static let cohereDownloadURL = URL(
+        string: "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf"
+    )!
+    public static let cohereExpectedBytes: Int64 = 527_797_280
+    public static let cohereExpectedSHA256 = "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
+    public static let cohereDiskSafetyMarginBytes: Int64 = 32_000_000
+    public static let cohereRequiredFreeBytes: Int64 = cohereExpectedBytes + cohereDiskSafetyMarginBytes
+    public static let cohereDisplaySizeMB = "527.8"
+    public static let cohereDisplayRoundedMB = "528 MB"
+
+    // OpenRouter endpoints (Spec §15)
+    public static let openRouterModelsURL = URL(string: "https://openrouter.ai/api/v1/models")!
+    public static let openRouterChatCompletionsURL = URL(string: "https://openrouter.ai/api/v1/chat/completions")!
+    public static let openRouterKeysURL = URL(string: "https://openrouter.ai/settings/keys")!
+    public static let openRouterPrivacyURL = URL(string: "https://openrouter.ai/settings/privacy")!
+
+    public static let openRouterSeedModels: [(provider: String, id: String, name: String)] = [
+        ("OpenAI", "openai/gpt-5.4-mini", "gpt-5.4-mini"),
+        ("Google", "google/gemini-3.1-flash-lite", "gemini-3.1-flash-lite"),
+        ("Anthropic", "anthropic/claude-haiku-4.5", "claude-haiku-4.5")
+    ]
+
+    public static var bundleIdentifier: String {
+        Bundle.main.bundleIdentifier ?? defaultBundleIdentifier
+    }
+
+    public static var displayVersion: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        return "v\(short ?? version)"
+    }
+
+    public static var applicationSupportDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent(internalName, isDirectory: true)
+    }
+
+    public static var modelsDirectory: URL {
+        applicationSupportDirectory.appendingPathComponent("Models", isDirectory: true)
+    }
+
+    public static var cohereModelFileURL: URL {
+        modelsDirectory.appendingPathComponent(cohereModelFilename, isDirectory: false)
+    }
+
+    public static var cachesDirectory: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches", isDirectory: true)
+        return base.appendingPathComponent(internalName, isDirectory: true)
+    }
+
+    public static var instanceLockURL: URL {
+        applicationSupportDirectory.appendingPathComponent("instance.lock", isDirectory: false)
+    }
+}
+
+public struct OSVersionInfo: Sendable, Equatable {
+    public let major: Int
+    public let minor: Int
+    public let patch: Int
+
+    public init(major: Int, minor: Int, patch: Int = 0) {
+        self.major = major
+        self.minor = minor
+        self.patch = patch
+    }
+
+    public static var current: OSVersionInfo {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return OSVersionInfo(major: v.majorVersion, minor: v.minorVersion, patch: v.patchVersion)
+    }
+
+    /// Apple SpeechAnalyzer / FoundationModels require macOS 26.0+.
+    public var supportsAppleSpeechAndIntelligence: Bool {
+        major >= 26
+    }
+
+    /// Scoped per-app cross-app authorization API was introduced in macOS 27.3+.
+    public var supportsScopedCrossAppAuthorization: Bool {
+        major > 27 || (major == 27 && minor >= 3)
+    }
+
+    /// NSPasteboard.accessBehavior was introduced in macOS 15.4+.
+    public var supportsPasteboardAccessBehavior: Bool {
+        major > 15 || (major == 15 && minor >= 4)
+    }
+}

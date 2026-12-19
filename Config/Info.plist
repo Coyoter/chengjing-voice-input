@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_TW</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hant</string>
+        <string>en</string>
+    </array>
+    <key>CFBundleDisplayName</key>
+    <string>澄境語音輸入法</string>
+    <key>CFBundleName</key>
+    <string>澄境語音輸入法</string>
+    <key>CFBundleExecutable</key>
+    <string>ChengjingVoiceApp</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.chengjing.voiceinput</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>按下聽寫快捷鍵或試說時，澄境語音輸入法會使用麥克風，在這台 Mac 將語音轉為文字。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>選擇 Apple Speech 時，澄境語音輸入法會使用這台 Mac 的本機語音辨識功能將語音轉為文字。</string>
+</dict>
+</plist>

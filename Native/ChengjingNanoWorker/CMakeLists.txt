@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.16)
+project(ChengjingNanoWorker LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT DEFINED TRANSCRIBE_CPP_DIR)
+    set(TRANSCRIBE_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.build-deps/transcribe.cpp")
+endif()
+
+set(TRANSCRIBE_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(TRANSCRIBE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(TRANSCRIBE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(TRANSCRIBE_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(TRANSCRIBE_BUILD_REAL_MODEL_TESTS OFF CACHE BOOL "" FORCE)
+set(TRANSCRIBE_INSTALL OFF CACHE BOOL "" FORCE)
+set(TRANSCRIBE_USE_OPENMP OFF CACHE BOOL "" FORCE)
+set(TRANSCRIBE_USE_SYSTEM_BLAS OFF CACHE BOOL "" FORCE)
+set(TRANSCRIBE_METAL ON CACHE BOOL "" FORCE)
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
+
+add_subdirectory("${TRANSCRIBE_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/transcribe_cpp" EXCLUDE_FROM_ALL)
+target_include_directories(transcribe PUBLIC "${TRANSCRIBE_CPP_DIR}/include")
+
+add_executable(ChengjingNanoWorker main.cpp)
+target_link_libraries(ChengjingNanoWorker PRIVATE transcribe)
+target_include_directories(ChengjingNanoWorker PRIVATE "${TRANSCRIBE_CPP_DIR}/include")
+target_compile_options(ChengjingNanoWorker PRIVATE -Wall -Wextra -Wno-unused-parameter)

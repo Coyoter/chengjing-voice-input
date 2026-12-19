@@ -1,0 +1,14 @@
+.build/
+.build-deps/
+.build-worker/
+.swiftpm/
+dist/
+DerivedData/
+*.xcodeproj
+.DS_Store
+*.swp
+*~
+*.gguf
+*.wav
+*.pcm
+Snapshots/
