@@ -245,6 +245,14 @@ public final class EventTapManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
+        // Healthy events flowing again reset the transient timeout counter so sporadic
+        // timeouts spread across hours do not falsely trigger permission-revoked handling.
+        lock.lock()
+        if consecutiveDisableCount != 0 {
+            consecutiveDisableCount = 0
+        }
+        lock.unlock()
+
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let rawFlags = event.flags.rawValue

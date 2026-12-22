@@ -1,5 +1,13 @@
 # 變更紀錄（Changelog）
 
+## v1.2.2（Build 10）— 2026-12-22
+
+### 修復喚醒失敗競態條件與背景高 CPU 占用
+- **修復推論輔助程式啟動自殺競態（`NanoWorkerClient`）**：`startRound()` 觸發 `invalidateCurrentRoundResources()` 時改採世代計數（`invalidateActiveSession()`），防止舊的 `terminateSession()` 背景任務在 Swift actor re-entrancy 期間誤殺剛啟動、正在進行握手的新回合 `ChengjingNanoWorker`，造成雙擊 `⌘` 已定位到輸入框卻立即失敗退回。
+- **修復 `stderr` 管線 EOF 空轉造成的 400%+ CPU 與執行緒洩漏**：舊版 `errPipe.fileHandleForReading.readabilityHandler` 未於 EOF 清除且未關閉管線，每完成一次聽寫便會永久殘留一條空轉 `NSFileHandle.fd_monitoring` 執行緒占用滿載 CPU。現改為直接重導至獨立 `/dev/null` 控制代碼（並於 `proc.run()` 後釋放父程序句柄，後備管線亦確保 EOF 清除與關閉）。
+- **修復 `onWaitingForFocus` 延遲回呼競態（`DictationCoordinator`）**：新增單回合 `captureInFlight` 旗標，避免已快速取得輸入框後，遲到的主執行緒回呼仍將狀態改回「正在確認輸入框」而讓載入期間的按鍵／點擊誤取消回合。
+- **重置事件監聽逾時累計（`EventTapManager`）**：正常鍵鼠事件通過時重置 `consecutiveDisableCount`，避免跨數小時的零星 `tapDisabledByTimeout` 累計滿 4 次後誤觸發權限變更中斷。
+
 ## v1.2.1（Build 9）— 2026-12-22
 
 ### 強化 Chromium／Electron 與跨 App 游標焦點確認

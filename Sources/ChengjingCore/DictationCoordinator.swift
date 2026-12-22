@@ -317,11 +317,17 @@ public final class DictationCoordinator {
         if !isTrial {
             setFocusWaitInterrupted(false)
             isWaitingForInitialFocus = false
+            let captureInFlight = AtomicBoolFlag()
+            captureInFlight.set(true)
 
             let capture = await targetProber.captureInitialTarget(
                 onWaitingForFocus: { [weak self] in
                     Task { @MainActor [weak self] in
-                        guard let self, self.isStillActive(roundID: roundID, expectedPhase: .preparing) else { return }
+                        guard let self,
+                              captureInFlight.get(),
+                              self.isStillActive(roundID: roundID, expectedPhase: .preparing) else {
+                            return
+                        }
                         self.isWaitingForInitialFocus = true
                         self.updateUI { state in
                             DictationUIState(
@@ -344,6 +350,7 @@ public final class DictationCoordinator {
                     return self.isFocusWaitInterrupted()
                 }
             )
+            captureInFlight.set(false)
             let wasWaiting = isWaitingForInitialFocus
             isWaitingForInitialFocus = false
             guard isStillActive(roundID: roundID, expectedPhase: .preparing) else { return }
@@ -1010,8 +1017,8 @@ public final class DictationCoordinator {
         previewTask = nil
 
         audioCapture.stop()
-        Task { [nanoWorker, appleSpeech] in
-            await nanoWorker.terminateSession()
+        nanoWorker.invalidateActiveSession()
+        Task { [appleSpeech] in
             await appleSpeech.cancel()
         }
     }

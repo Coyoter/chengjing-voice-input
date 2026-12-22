@@ -145,18 +145,46 @@ public protocol NanoWorkerManaging: Sendable {
         timeoutSeconds: TimeInterval
     ) async throws -> NanoWorkerResponse
     func terminateSession() async
+    /// Synchronously invalidates the currently active worker session so a stale teardown
+    /// can never race ahead and kill a newer round's worker during handshake.
+    func invalidateActiveSession()
+}
+
+public extension NanoWorkerManaging {
+    func invalidateActiveSession() {
+        Task { await terminateSession() }
+    }
 }
 
 /// Process supervisor for the bundled arm64 ChengjingNanoWorker executable (Spec §13).
 /// Loads once per round, reuses the same session across previews and final,
 /// and forcefully tears down on cancellation or exit so zero orphan workers remain.
 public actor NanoWorkerClient: NanoWorkerManaging {
+    private final class GenerationState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 0
+
+        var current: UInt64 {
+            lock.withLock { value }
+        }
+
+        func advance() -> UInt64 {
+            lock.withLock {
+                value &+= 1
+                return value
+            }
+        }
+    }
+
     private let helperURLProvider: @Sendable () -> URL?
     private let ioQueue = DispatchQueue(label: "local.chengjing.nanoworker.io", qos: .userInitiated)
+    private let generationState = GenerationState()
 
     private var process: Process?
     private var stdinPipe: Pipe?
     private var stdoutPipe: Pipe?
+    private var stderrPipe: Pipe?
+    private var sessionGeneration: UInt64 = 0
     private var nextRequestID: UInt64 = 0
     private var activeBackend: String = ""
 
@@ -182,8 +210,20 @@ public actor NanoWorkerClient: NanoWorkerManaging {
         return nil
     }
 
+    public nonisolated func invalidateActiveSession() {
+        let invalidatedGen = generationState.advance()
+        Task { [weak self] in
+            await self?.terminateSession(ifGenerationAtMost: invalidatedGen)
+        }
+    }
+
     public func prepareSession(modelURL: URL, languageCode: String) async throws -> String {
-        await terminateSession()
+        let myGeneration = generationState.advance()
+        await terminateSession(ifGenerationAtMost: myGeneration - 1)
+
+        guard generationState.current == myGeneration else {
+            throw NanoWorkerError.cancelled
+        }
 
         guard let helperURL = helperURLProvider(),
               FileManager.default.isExecutableFile(atPath: helperURL.path) else {
@@ -199,33 +239,71 @@ public actor NanoWorkerClient: NanoWorkerManaging {
 
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
 
-        // Drain stderr silently so pipe buffer can never block worker.
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            _ = handle.availableData
+        // Redirect stderr to /dev/null instead of an unclosed NSFileHandle readabilityHandler,
+        // preventing EOF busy-spin threads (100% CPU per finished dictation round).
+        let ownedNullStderr = FileHandle(forWritingAtPath: "/dev/null")
+        var fallbackErrPipe: Pipe?
+        if let ownedNullStderr {
+            proc.standardError = ownedNullStderr
+        } else {
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+            errPipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                }
+            }
+            fallbackErrPipe = errPipe
         }
 
         do {
             try proc.run()
         } catch {
-            errPipe.fileHandleForReading.readabilityHandler = nil
+            try? ownedNullStderr?.close()
+            fallbackErrPipe?.fileHandleForReading.readabilityHandler = nil
+            try? fallbackErrPipe?.fileHandleForReading.close()
             throw NanoWorkerError.handshakeFailed(error.localizedDescription)
+        }
+        // The child process now holds its own duplicated descriptor for /dev/null.
+        try? ownedNullStderr?.close()
+
+        guard generationState.current == myGeneration else {
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            fallbackErrPipe?.fileHandleForReading.readabilityHandler = nil
+            try? fallbackErrPipe?.fileHandleForReading.close()
+            if proc.isRunning {
+                proc.terminate()
+                let pid = proc.processIdentifier
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if proc.isRunning {
+                    kill(pid, SIGKILL)
+                }
+            }
+            throw NanoWorkerError.cancelled
         }
 
         self.process = proc
         self.stdinPipe = inPipe
         self.stdoutPipe = outPipe
+        self.stderrPipe = fallbackErrPipe
+        self.sessionGeneration = myGeneration
 
         do {
             let backend = try await readHandshake(from: outPipe.fileHandleForReading)
+            guard self.sessionGeneration == myGeneration,
+                  generationState.current == myGeneration else {
+                await terminateSession(ifGenerationAtMost: myGeneration)
+                throw NanoWorkerError.cancelled
+            }
             self.activeBackend = backend
             return backend
         } catch {
-            await terminateSession()
+            await terminateSession(ifGenerationAtMost: myGeneration)
             throw error
         }
     }
@@ -242,6 +320,7 @@ public actor NanoWorkerClient: NanoWorkerManaging {
             throw NanoWorkerError.processCrashed
         }
 
+        let capturedGeneration = sessionGeneration
         nextRequestID += 1
         let reqID = nextRequestID
         let payload = try NanoWorkerWireCodec.encodeRequest(
@@ -276,23 +355,37 @@ public actor NanoWorkerClient: NanoWorkerManaging {
         } onCancel: {
             // Never kill the warm worker process when a preview loop cancels upon Enter/finish;
             // the serial ioQueue lets any ~40ms in-flight preview drain cleanly before `.final` runs!
+            // Cap termination to capturedGeneration so a cancelled final request cannot kill a newer round.
             if shouldTerminateOnCancel {
-                Task { await self.terminateSession() }
+                Task { await self.terminateSession(ifGenerationAtMost: capturedGeneration) }
             }
         }
     }
 
     public func terminateSession() async {
+        _ = generationState.advance()
+        await terminateSession(ifGenerationAtMost: nil)
+    }
+
+    public func terminateSession(ifGenerationAtMost maxGeneration: UInt64?) async {
+        if let maxGeneration, sessionGeneration > maxGeneration {
+            return
+        }
+
         let proc = process
         let inPipe = stdinPipe
         let outPipe = stdoutPipe
+        let errPipe = stderrPipe
         process = nil
         stdinPipe = nil
         stdoutPipe = nil
+        stderrPipe = nil
         activeBackend = ""
 
+        errPipe?.fileHandleForReading.readabilityHandler = nil
         try? inPipe?.fileHandleForWriting.close()
         try? outPipe?.fileHandleForReading.close()
+        try? errPipe?.fileHandleForReading.close()
 
         if let proc, proc.isRunning {
             proc.terminate()
