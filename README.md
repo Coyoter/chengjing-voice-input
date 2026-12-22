@@ -14,8 +14,8 @@
 - **不搶焦點、不誤送**：
   - 實體修飾鍵雙擊偵測（單按 0–310 ms、間隔 0–360 ms、第二次放開觸發），不干擾 `⌘C` / `⌘V` / `⌘Tab` / `⌘Space`。
   - 雙結束模式：`Enter` 確認停留後送出（可關閉）、再次雙擊同側 `⌘` 只輸入文字、`Esc` 隨時取消。
-  - 鎖定原始目標 PID／視窗／欄位；採用三層原子輸入架構（輕量白名單剪貼簿快照＋一次 `⌘V`＋600 ms 還原、原生 App `kAXSelectedTextAttribute` 零觸碰剪貼簿原子寫入、Electron／網頁單次 `⌘V` 不中斷保底），絕不讀取 500 MB Office 或大型圖檔，千字長段落一次到位不亂跳。
-  - 寫入後持續回讀至少 180 ms 確認文字穩定停留才發送單次 Return；焦點移位或文字消失立即停止並於記憶體保留最近文字 10 分鐘供手動複製。
+  - 鎖定原始目標 PID／視窗／欄位與游標範圍，並支援通用輔助使用喚醒（`AXManualAccessibility`／`AXEnhancedUserInterface` 重讀確認）與最多約 6 秒非阻塞漸進式定位（顯示「正在確認輸入框」、點擊／按鍵／切換視窗或按 `Esc` 立即停止）；採用三層原子輸入架構（輕量白名單剪貼簿快照＋一次 `⌘V`＋600 ms 還原、原生 App `kAXSelectedTextAttribute` 零觸碰剪貼簿原子寫入、Electron／網頁單次 `⌘V` 不中斷保底），絕不讀取 500 MB Office 或大型圖檔，千字長段落一次到位不亂跳。
+  - 於初始定位、辨識完成、AI 潤飾完成、貼上前與送出前五個檢查點驗證同一輸入框並處理暫時性不可讀，焦點移位或持續無法確認立即停止並保留文字；另提供不記錄使用者文字的焦點診斷日誌（`~/Library/Logs/ChengjingVoice/focus-diagnostics.log`）。
 - **隱私優先的選用文字潤飾**：
   - 預設關閉潤飾；macOS 26+ 支援本機 **Apple Intelligence**（弱連結 `FoundationModels`）。
   - 跨版本支援 **OpenRouter**（API Key 僅存 macOS 鑰匙圈、首次同意確認、預設 `data_collection: "deny"` 與 `zdr: true`、每次展開即時查詢 OpenAI／Google／Anthropic 三家公開目錄推薦）。
@@ -46,7 +46,7 @@
 需要 macOS（Apple Silicon）、Swift 6+ 工具鏈（Xcode 或相容 Command Line Tools）、CMake 3.16+ 與 Git：
 
 ```bash
-# 1. 執行全部自動化單元測試（51 項測試涵蓋手勢、校對防護、OpenRouter、模型驗證、寫入回讀與協調器）
+# 1. 執行全部自動化單元測試（60 項測試涵蓋焦點恢復、手勢、校對防護、OpenRouter、模型驗證、寫入回讀與協調器）
 ./Scripts/run-tests.sh
 
 # 2. 完整建置 Release：編譯 ChengjingNanoWorker、產生 AppIcon.icns、組裝 .app、檢查 Mach-O 與弱連結、簽章並打包 ZIP + SHA-256

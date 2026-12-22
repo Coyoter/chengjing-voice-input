@@ -1,9 +1,9 @@
-# 澄境語音輸入法 — 驗收測試報告（Spec 1.0，App v1.2.0）
+# 澄境語音輸入法 — 驗收測試報告（Spec 1.0，App v1.2.1）
 
 本報告依規格第 20–23 節與 63 項驗收案例逐一紀錄實測狀態，並嚴格區分：
 
 - **真機通過**：於本機 Apple Silicon（`arm64`）、macOS 27.4 實機執行 Release 產物或真實網路／系統檢查通過。
-- **模擬通過**：透過確定性單元測試（`./Scripts/run-tests.sh`，共 51 項測試、0 失敗）以注入時鐘、假焦點、假剪貼簿與網路替身驗證核心行為。
+- **模擬通過**：透過確定性單元測試（`./Scripts/run-tests.sh`，共 60 項測試、0 失敗）以注入時鐘、假焦點／假 AX 後端、假剪貼簿與網路替身驗證核心行為。
 - **尚待真機驗證**：需實際授予系統麥克風／跨 App 輔助使用權限、真實麥克風口述、macOS 15.x 實機或使用者個人付費 OpenRouter 金鑰方能完成之項目（遵循規格不代替使用者授與系統隱私權限、不註冊登入項目、不要求交付個人金鑰之原則）。
 
 ---
@@ -18,10 +18,11 @@
 | 弱連結檢查 | `Speech.framework`、`FoundationModels.framework` 皆為 `LC_LOAD_WEAK_DYLIB` |
 | 推論輔助程式 | `ChengjingNanoWorker`（`arm64`，`minos 15.0`，`transcribe.cpp` 0.6.0 commit `fcdf11c`，Metal 內嵌，自檢 `ok status=0 metal=1`） |
 | 簽章與封裝 | 本機 ad-hoc 簽章（`-`）由內往外通過 `codesign --verify --deep --strict`；未經 Apple 公證 |
-| 封裝檔 SHA-256 | `97ceb1b64af5fa222537b82d799b8cc421f45a0118a5eec7ca508e19860c0a79`（`ChengjingVoice-1.2.0-arm64.zip`） |
+| 封裝檔 SHA-256 | `c5aa4c7ca6959951a58f19e148f8964f65d9d5ade765cef1d12377655c601f64`（`ChengjingVoice-1.2.1-arm64.zip`） |
 | 視覺 @2x 截圖與 sRGB | `1520 × 1092 px`，淺／深色 `paper`、`card`、`mint` 純色區最大 sRGB 通道誤差 **0**（門檻 ≤ 2） |
 | 公開目錄實連檢查 | `GET https://openrouter.ai/api/v1/models` 即時取回 475 筆公開模型；三家出廠示例 ID 均存在於目前目錄 |
-| 自動化測試套件 | `./Scripts/run-tests.sh`：**51 / 51 通過，0 失敗**（1.26 秒） |
+| 自動化測試套件 | `./Scripts/run-tests.sh`：**60 / 60 通過，0 失敗**（1.57 秒） |
+| 通用 AX 焦點恢復與五段檢查點（v1.2.1） | 實作 `AccessibilityBackend` 與非阻塞探測佇列：正常取得焦點時 0 延遲立即聽寫；遇到 `-25212`／`-25204` 時依目標 App 支援程度通用嘗試 `AXManualAccessibility`（支援或 `-25205` 略過）與 `AXEnhancedUserInterface`（即使寫入回傳 `-25208` 仍一律重讀確認），最多等待約 6 秒並於浮窗顯示「正在確認輸入框」；點擊、按鍵、切窗、換 App 或按 `Esc` 立即中斷；全流程五段檢查點皆支援暫時不可讀恢復與持續不可讀拒送；新增不含任何文字內容的 JSONL 診斷日誌（9 項新單元測試全數通過） |
 | 三層原子輸入架構（v1.2.0） | 全面移除日常 20 字分段打字；輕量白名單（純文字、`html`、`rtf`、網址、Chromium 文字、`file-url`）快照＋一次 `⌘V`＋600 ms 還原；圖片／Office（`com.microsoft.*`）零讀取保護；原生 App 先試 `kAXSelectedTextAttribute` 原子寫入並驗證生效，不支援時直接單次 `⌘V` 不中斷（新增 3,000 字一次貼上與零觸碰剪貼簿測試全數通過） |
 | 送出確認簡化（v1.1.3） | 移除強制逐字回讀 180 ms 檢查，改為短暫緩衝（120 ms／長段落 180 ms）後只驗證焦點未變且無修飾鍵按住即送出 Return；仍保留切換視窗／欄位即停止與剪貼簿保護 |
 | 聽寫浮窗置頂修正（v1.1.1） | `DictationHUDPanel` 層級由 `statusBar`（25）提升至 `screenSaver`（1000），停用 `canHide`，並於階段切換與 `activeSpaceDidChangeNotification` 主動 `orderFrontRegardless()`，確保全螢幕 App（如全螢幕 Antigravity）與跨 Space 切換時浮窗仍置頂且不搶焦點 |

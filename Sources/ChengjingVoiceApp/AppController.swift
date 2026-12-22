@@ -188,6 +188,11 @@ public final class AppController: ObservableObject {
                     self.coordinator.handlePermissionRevoked()
                     self.refreshCapabilities(forceTapRecreate: false)
                 }
+            },
+            userInteractionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.coordinator.handleUserInteractionDuringFocusWait()
+                }
             }
         )
 

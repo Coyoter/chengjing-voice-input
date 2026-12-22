@@ -243,7 +243,10 @@ struct DictationHUDCardView: View {
                     }
                 }
             } else {
-                let bodyText = state.previewText.isEmpty ? "請開始說話…" : state.previewText
+                let placeholderText = (state.phase == .preparing && state.statusTitle == "正在確認輸入框")
+                    ? "請保持游標在輸入框內"
+                    : "請開始說話…"
+                let bodyText = state.previewText.isEmpty ? placeholderText : state.previewText
                 Text(bodyText)
                     .font(.system(size: 16, weight: .medium))
                     .lineSpacing(3)

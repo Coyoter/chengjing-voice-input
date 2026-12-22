@@ -99,8 +99,27 @@ public final class DictationCoordinator {
     private var timerTask: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
     private var noticeHideTask: Task<Void, Never>?
+    private final class AtomicBoolFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+
+        func set(_ newValue: Bool) {
+            lock.lock()
+            value = newValue
+            lock.unlock()
+        }
+
+        func get() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
     private var isPreviewInFlight = false
     private var lastSubmittedRoundID: UUID?
+    private var isWaitingForInitialFocus = false
+    private let focusWaitInterruptFlag = AtomicBoolFlag()
 
     public init(
         settingsStore: SettingsStore,
@@ -210,6 +229,23 @@ public final class DictationCoordinator {
         showNotice(message: "跨 App 權限已變更，已停止聽寫。", preservedText: nil)
     }
 
+    /// Stops initial focus confirmation immediately when the user clicks elsewhere or presses a key while waiting.
+    public func handleUserInteractionDuringFocusWait() {
+        guard uiState.phase == .preparing, isWaitingForInitialFocus else { return }
+        setFocusWaitInterrupted(true)
+        invalidateCurrentRoundResources()
+        activeIsTrial = false
+        emitIdle()
+    }
+
+    private nonisolated func setFocusWaitInterrupted(_ interrupted: Bool) {
+        focusWaitInterruptFlag.set(interrupted)
+    }
+
+    private nonisolated func isFocusWaitInterrupted() -> Bool {
+        focusWaitInterruptFlag.get()
+    }
+
     // MARK: - Round Lifecycle
 
     private nonisolated func store(for recognizer: RecognizerPreference) -> ModelStore? {
@@ -279,21 +315,66 @@ public final class DictationCoordinator {
     private func runPrepareAndListen(roundID: UUID, settings: AppSettings, isTrial: Bool) async {
         // 1. Capture external target BEFORE showing HUD / opening microphone (Spec §18.1).
         if !isTrial {
-            let capture = await targetProber.captureInitialTarget()
+            setFocusWaitInterrupted(false)
+            isWaitingForInitialFocus = false
+
+            let capture = await targetProber.captureInitialTarget(
+                onWaitingForFocus: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isStillActive(roundID: roundID, expectedPhase: .preparing) else { return }
+                        self.isWaitingForInitialFocus = true
+                        self.updateUI { state in
+                            DictationUIState(
+                                roundID: state.roundID,
+                                isTrial: state.isTrial,
+                                phase: state.phase,
+                                recognizer: state.recognizer,
+                                submitOnEnter: state.submitOnEnter,
+                                statusTitle: "正在確認輸入框",
+                                previewText: state.previewText,
+                                trialFinalText: nil,
+                                audioLevel: 0,
+                                elapsedSeconds: 0
+                            )
+                        }
+                    }
+                },
+                isInterrupted: { [weak self] in
+                    guard let self else { return true }
+                    return self.isFocusWaitInterrupted()
+                }
+            )
+            let wasWaiting = isWaitingForInitialFocus
+            isWaitingForInitialFocus = false
             guard isStillActive(roundID: roundID, expectedPhase: .preparing) else { return }
 
             switch capture {
             case .success(let target):
                 activeTarget = target
+                if wasWaiting || uiState.statusTitle == "正在確認輸入框" {
+                    let prepTitle = "正在準備 \(settings.recognizer.footerName)"
+                    updateUI { state in
+                        DictationUIState(
+                            roundID: state.roundID,
+                            isTrial: state.isTrial,
+                            phase: state.phase,
+                            recognizer: state.recognizer,
+                            submitOnEnter: state.submitOnEnter,
+                            statusTitle: prepTitle,
+                            previewText: state.previewText,
+                            trialFinalText: nil,
+                            audioLevel: 0,
+                            elapsedSeconds: 0
+                        )
+                    }
+                }
             case .failure(let reason):
                 invalidateCurrentRoundResources()
                 switch reason {
                 case .secureInputOrPasswordField:
                     showNotice(message: "此欄位受保護，無法聽寫。", preservedText: nil)
-                case .selfApplication:
-                    // Ignore double-tap inside our own settings window.
-                    emitIdle()
-                case .screenLocked:
+                case .selfApplication, .screenLocked, .interruptedByUser:
+                    // Ignore double-tap inside our own window, locked screen, or user click/key/window switch during wait.
                     emitIdle()
                 case .unauthorizedTarget:
                     showNotice(message: "此 App 尚未獲得授權，請先至使用權限設定。", preservedText: nil)
@@ -572,17 +653,24 @@ public final class DictationCoordinator {
             let focusCheck = await targetProber.verifyFocus(
                 against: target,
                 expectedSelection: target.initialSelection,
-                allowUnchangedOriginalSelection: true
+                allowUnchangedOriginalSelection: true,
+                phase: .afterTranscription
             )
             guard isStillActive(roundID: roundID, expectedPhase: .finishing) else { return }
-            if focusCheck == .changed {
+            switch focusCheck {
+            case .same:
+                break
+            case .changed:
                 invalidateCurrentRoundResources()
                 showNotice(message: "輸入位置已變更，文字已保留。", preservedText: finalSourceText)
                 return
-            }
-            if focusCheck == .protectedOrUnauthorized {
+            case .protectedOrUnauthorized:
                 invalidateCurrentRoundResources()
                 showNotice(message: "權限或目標狀態已變更，文字已保留。", preservedText: finalSourceText)
+                return
+            case .temporarilyUnreadable:
+                invalidateCurrentRoundResources()
+                showNotice(message: "無法確認目前輸入框位置，文字已保留。", preservedText: finalSourceText)
                 return
             }
         }
@@ -626,6 +714,34 @@ public final class DictationCoordinator {
             } else {
                 // Fallback silently to full source transcript while preserving submit choice (Spec §19).
                 textToDeliver = finalSourceText
+            }
+
+            // 3b. Focus checkpoint AFTER AI polish and BEFORE entering `.inserting` so transient focus
+            //     glitches recover cleanly and focus changes / unreadable focus never mis-deliver.
+            if !isTrial, let target {
+                let postPolishFocus = await targetProber.verifyFocus(
+                    against: target,
+                    expectedSelection: target.initialSelection,
+                    allowUnchangedOriginalSelection: true,
+                    phase: .afterPolish
+                )
+                guard isStillActive(roundID: roundID, expectedPhase: .polishing) else { return }
+                switch postPolishFocus {
+                case .same:
+                    break
+                case .changed:
+                    invalidateCurrentRoundResources()
+                    showNotice(message: "輸入位置已變更，文字已保留。", preservedText: textToDeliver)
+                    return
+                case .protectedOrUnauthorized:
+                    invalidateCurrentRoundResources()
+                    showNotice(message: "權限或目標狀態已變更，文字已保留。", preservedText: textToDeliver)
+                    return
+                case .temporarilyUnreadable:
+                    invalidateCurrentRoundResources()
+                    showNotice(message: "無法確認目前輸入框位置，文字已保留。", preservedText: textToDeliver)
+                    return
+                }
             }
         } else {
             guard isStillActive(roundID: roundID, expectedPhase: .finishing) else { return }
@@ -883,6 +999,8 @@ public final class DictationCoordinator {
         activeTarget = nil
         listeningStartMonotonic = nil
         isPreviewInFlight = false
+        isWaitingForInitialFocus = false
+        setFocusWaitInterrupted(true)
 
         roundTask?.cancel()
         roundTask = nil

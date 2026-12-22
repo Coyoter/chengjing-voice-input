@@ -387,7 +387,8 @@ public final class TextInjector: @unchecked Sendable {
         let preFocus = await prober.verifyFocus(
             against: snapshot,
             expectedSelection: snapshot.initialSelection,
-            allowUnchangedOriginalSelection: true
+            allowUnchangedOriginalSelection: true,
+            phase: .beforePaste
         )
         switch preFocus {
         case .same:
@@ -424,12 +425,18 @@ public final class TextInjector: @unchecked Sendable {
             let postSnapFocus = await prober.verifyFocus(
                 against: snapshot,
                 expectedSelection: snapshot.initialSelection,
-                allowUnchangedOriginalSelection: true
+                allowUnchangedOriginalSelection: true,
+                phase: .beforePaste
             )
-            guard case .same = postSnapFocus else {
-                return postSnapFocus == .changed
-                    ? .focusChanged(preservedText: text)
-                    : .targetRejectedOrProtected(preservedText: text)
+            switch postSnapFocus {
+            case .same:
+                break
+            case .changed:
+                return .focusChanged(preservedText: text)
+            case .protectedOrUnauthorized:
+                return .targetRejectedOrProtected(preservedText: text)
+            case .temporarilyUnreadable:
+                return .partialOrUnconfirmed(preservedText: text)
             }
 
             if let heldChangeCount = pasteboard.writeTemporaryPlainText(text, expectedChangeCount: pbSnapshot.changeCount) {
@@ -454,12 +461,18 @@ public final class TextInjector: @unchecked Sendable {
             let preOverwriteFocus = await prober.verifyFocus(
                 against: snapshot,
                 expectedSelection: snapshot.initialSelection,
-                allowUnchangedOriginalSelection: true
+                allowUnchangedOriginalSelection: true,
+                phase: .beforePaste
             )
-            guard case .same = preOverwriteFocus else {
-                return preOverwriteFocus == .changed
-                    ? .focusChanged(preservedText: text)
-                    : .targetRejectedOrProtected(preservedText: text)
+            switch preOverwriteFocus {
+            case .same:
+                break
+            case .changed:
+                return .focusChanged(preservedText: text)
+            case .protectedOrUnauthorized:
+                return .targetRejectedOrProtected(preservedText: text)
+            case .temporarilyUnreadable:
+                return .partialOrUnconfirmed(preservedText: text)
             }
 
             guard let heldChangeCount = pasteboard.writePlainTextWithoutSnapshot(text),
@@ -490,10 +503,13 @@ public final class TextInjector: @unchecked Sendable {
             return .modifiersHeld(preservedText: text)
         }
 
-        let finalCheck = await prober.readbackSample(for: snapshot, expectedRange: nil)
-        switch finalCheck.checkState {
+        let finalCheck = await prober.verifyFocusBeforeSubmit(against: snapshot, isCancelled: isCancelled)
+        switch finalCheck {
         case .same:
             guard !isCancelled() else { return .cancelled }
+            guard !prober.arePhysicalModifiersPressed() else {
+                return .modifiersHeld(preservedText: text)
+            }
             let posted = poster.postReturnKey(to: snapshot.pid)
             return posted ? .insertedAndSubmitted : .partialOrUnconfirmed(preservedText: text)
         case .changed:
@@ -501,22 +517,7 @@ public final class TextInjector: @unchecked Sendable {
         case .protectedOrUnauthorized:
             return .targetRejectedOrProtected(preservedText: text)
         case .temporarilyUnreadable:
-            // Retry once briefly before giving up.
-            try? await clock.sleep(nanoseconds: 80_000_000)
-            guard !isCancelled() else { return .cancelled }
-            let retryCheck = await prober.readbackSample(for: snapshot, expectedRange: nil)
-            switch retryCheck.checkState {
-            case .same:
-                guard !isCancelled() else { return .cancelled }
-                let posted = poster.postReturnKey(to: snapshot.pid)
-                return posted ? .insertedAndSubmitted : .partialOrUnconfirmed(preservedText: text)
-            case .changed:
-                return .focusChanged(preservedText: text)
-            case .protectedOrUnauthorized:
-                return .targetRejectedOrProtected(preservedText: text)
-            case .temporarilyUnreadable:
-                return .partialOrUnconfirmed(preservedText: text)
-            }
+            return .partialOrUnconfirmed(preservedText: text)
         }
     }
 

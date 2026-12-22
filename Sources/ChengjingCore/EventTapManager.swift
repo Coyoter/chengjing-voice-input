@@ -18,6 +18,7 @@ public final class EventTapManager: @unchecked Sendable {
     private var phaseProvider: () -> GestureSessionPhase = { .idle }
     private var actionHandler: (GestureAction) -> Void = { _ in }
     private var tapDisabledHandler: () -> Void = {}
+    private var userInteractionHandler: () -> Void = {}
     private var consecutiveDisableCount = 0
 
     public init(detector: GestureDetector) {
@@ -31,12 +32,14 @@ public final class EventTapManager: @unchecked Sendable {
     public func configure(
         phaseProvider: @escaping () -> GestureSessionPhase,
         actionHandler: @escaping (GestureAction) -> Void,
-        tapDisabledHandler: @escaping () -> Void
+        tapDisabledHandler: @escaping () -> Void,
+        userInteractionHandler: @escaping () -> Void = {}
     ) {
         lock.lock()
         self.phaseProvider = phaseProvider
         self.actionHandler = actionHandler
         self.tapDisabledHandler = tapDisabledHandler
+        self.userInteractionHandler = userInteractionHandler
         lock.unlock()
     }
 
@@ -264,6 +267,13 @@ public final class EventTapManager: @unchecked Sendable {
             let callback = actionHandler
             DispatchQueue.main.async {
                 callback(action)
+            }
+        } else if phase == .preparing && (inputKind == .mouseDown || inputKind == .keyDown) {
+            lock.lock()
+            let interactionCallback = userInteractionHandler
+            lock.unlock()
+            DispatchQueue.main.async {
+                interactionCallback()
             }
         }
 
