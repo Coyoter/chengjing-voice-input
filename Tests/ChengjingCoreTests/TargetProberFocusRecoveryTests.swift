@@ -669,10 +669,11 @@ final class TargetProberFocusRecoveryTests: XCTestCase {
         XCTAssertEqual(poster.returnCount, 1)
 
         // (d) Readable before paste, persistent unreadable before Return -> pastes once, ZERO Return!
+        // Note: preFocus, axPreFocus, and preOverwriteFocus perform 3 focus checks before posting ⌘V.
         var failSubmitCalls = 0
         backend.focusedElementHandler = { _ in
             failSubmitCalls += 1
-            if failSubmitCalls <= 2 {
+            if failSubmitCalls <= 3 {
                 return AXReadResult(value: textArea.handle, errorCode: AXError.success.rawValue)
             }
             return AXReadResult(value: nil, errorCode: AXError.noValue.rawValue)

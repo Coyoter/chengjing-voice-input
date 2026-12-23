@@ -1,5 +1,22 @@
 # 變更紀錄（Changelog）
 
+## v1.2.3（Build 11）— 2026-12-23
+
+### 深度穩定性修復（P0 / P1 / P2）與待機 0% CPU 最佳化
+- **P0-1 防範輔助程序崩潰觸發 `SIGPIPE`（`-13`）閃退**：`NanoWorkerClient` 寫入端與喚醒管線啟用 `F_SETNOSIGPIPE` 與 `O_NONBLOCK`，捕捉 `EPIPE` 等管線異常並乾淨回報 `processCrashed` 釋放資源，主程式在模型載入、預覽、最終辨識與大型音訊傳輸中途崩潰時均不閃退。
+- **P0-2 真正可中斷的硬逾時機制**：新增 `AsyncTimeout` 與 per-session `wakePipe` + `poll()`，涵蓋握手、預覽（8s／12s）、最終辨識（120s）、模型準備（150s）、Apple Speech 結束逾時（9s）、AI 潤飾與文字輸入逾時；逾時立即中止阻塞讀寫與無回應程序（保留 `v1.2.2` `sessionGeneration` 防誤殺與 `/dev/null` `stderr` 重導）。
+- **P0-3 貼上失敗絕不按下 Enter**：在 `Return` 送出前加入分級確認機制——原生可讀欄位與超過 16 KB 文件（`kAXNumberOfCharactersAttribute`）嚴格驗證內容或長度變化，具備即時游標欄位確認游標位移，完全無法回讀內容的 Electron／網頁編輯器維持相容不誤擋；確認貼上失敗時回報「原輸入框沒有收到文字」且不重複貼上、不送出 `Enter`、保留辨識文字。
+- **P0-4 `Esc` 取消後嚴禁任何寫入／貼上／送出**：於每次非同步焦點驗證與等待結束後，以及寫入剪貼簿、AX 直接寫入、`⌘V`、`Return` 前皆同步檢查回合取消令牌與 `Task.isCancelled`。
+- **P1-5 保護使用者新複製內容**：剪貼簿快照完成後若 `changeCount` 變動，絕不退回 `writePlainTextWithoutSnapshot()` 覆蓋新複製內容；改嘗試零剪貼簿 AX 寫入，不支援時停止並提示保留文字。
+- **P1-6 快速連續聽寫繼承原始剪貼簿**：`TextInjector` 改採單一 `ActiveClipboardSession` 繼承鏈，600 ms 還原前再次聽寫會繼承最初的「原始資料」，不再把第一段口述當成備份；使用者中途主動複製仍永遠優先。
+- **P1-7 180 ms 剪貼簿讀取硬逾時與單讀取上限**：改用 `AsyncTimeout` 準時返回，並以 `isReadInFlight` 防止背景阻塞讀取無限堆積。
+- **P1-8 偵測延遲提供與 Sender-Only 剪貼簿格式**：透過 Carbon `PasteboardGetItemFlavorFlags`（純中繼資料、零讀取）略過 `kPasteboardFlavorPromised` 與 `kPasteboardFlavorSenderOnly`，保留格式白名單並以 `autoreleasepool` 包覆讀取。
+- **P1-9 AX 直接輸入前補齊完整確認**：執行 `kAXSelectedTextAttribute` 前重新確認取消狀態、焦點（App／視窗／欄位／游標）與實體修飾鍵。
+- **P2-10 模型 SHA-256 驗證固定 ~1 MiB 緩衝**：`ModelStore.verifyFile` 改以 POSIX `O_NOFOLLOW` + 單一重用 1 MiB 緩衝區串流計算 SHA-256，並移至背景 utility 佇列；64 MiB 實測記憶體增量由 `+64.2 MiB` 降至 `+0.81 MiB`。
+- **P2-11 Apple Speech 有界音訊緩衝與同步順序推送**：移除 `.unbounded` 與每片段建立 `Task`，改用有界 `AsyncStream`（上限 256 塊）與明確溢位錯誤（`AppleSpeechError.bufferOverflow`），避免靜默回傳截斷結果。
+- **P2-12 確實釋放錄音 PCM 緩衝**：於最終辨識取得快照後立即及所有中止／錯誤／休眠／結束路徑呼叫 `audioCapture.clearRecordedSamples()`。
+- **待機 0% CPU 最佳化**：浮窗 `.idle` 隱藏時卸載 `DottedSpinnerView` 停止無限旋轉動畫；權限輪詢比較語意欄位（排除 `checkedAt`）、`LoginItemManager` 與 `MenuBarController` 狀態未變時不重複發布或重建 `NSImage`。另補齊 `EphemeralOpenRouterTransport.deinit` 釋放 `URLSession`。
+
 ## v1.2.2（Build 10）— 2026-12-22
 
 ### 修復喚醒失敗競態條件與背景高 CPU 占用

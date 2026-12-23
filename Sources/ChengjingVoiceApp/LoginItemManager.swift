@@ -33,18 +33,26 @@ public final class LoginItemManager: ObservableObject {
     }
 
     public func refresh() {
+        let nextState: LoginItemState
+        var clearError = false
         switch SMAppService.mainApp.status {
         case .enabled:
-            state = .enabled
-            lastErrorMessage = nil
+            nextState = .enabled
+            clearError = true
         case .requiresApproval:
-            state = .requiresApproval
+            nextState = .requiresApproval
         case .notRegistered:
-            state = .disabled
+            nextState = .disabled
         case .notFound:
-            state = .notFound
+            nextState = .notFound
         @unknown default:
-            state = .disabled
+            nextState = .disabled
+        }
+        if state != nextState {
+            state = nextState
+        }
+        if clearError && lastErrorMessage != nil {
+            lastErrorMessage = nil
         }
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public enum NanoWorkerRequestKind: UInt8, Sendable {
     case preview = 1
@@ -58,8 +59,9 @@ public enum NanoWorkerWireCodec {
             throw NanoWorkerError.protocolViolation("samples_exceed_limit")
         }
 
+        let sampleBytes = samples.count * MemoryLayout<Float>.size
         var data = Data()
-        data.reserveCapacity(18 + langData.count + samples.count * MemoryLayout<Float>.size)
+        data.reserveCapacity(18 + langData.count + sampleBytes)
         appendLE(protocolVersion, to: &data)
         appendLE(requestID, to: &data)
         data.append(kind.rawValue)
@@ -68,11 +70,15 @@ public enum NanoWorkerWireCodec {
         data.append(langData)
 
         if !samples.isEmpty {
-            samples.withUnsafeBufferPointer { ptr in
-                for sample in ptr {
+            samples.withUnsafeBytes { rawBuf in
+                #if _endian(little)
+                data.append(rawBuf.bindMemory(to: UInt8.self))
+                #else
+                for sample in samples {
                     let bits = sample.bitPattern.littleEndian
                     withUnsafeBytes(of: bits) { data.append(contentsOf: $0) }
                 }
+                #endif
             }
         }
         return data
@@ -138,6 +144,7 @@ public enum NanoWorkerWireCodec {
 
 public protocol NanoWorkerManaging: Sendable {
     func prepareSession(modelURL: URL, languageCode: String) async throws -> String
+    func prepareSession(modelURL: URL, languageCode: String, timeoutSeconds: TimeInterval) async throws -> String
     func transcribe(
         kind: NanoWorkerRequestKind,
         languageCode: String,
@@ -151,15 +158,25 @@ public protocol NanoWorkerManaging: Sendable {
 }
 
 public extension NanoWorkerManaging {
+    func prepareSession(modelURL: URL, languageCode: String, timeoutSeconds: TimeInterval) async throws -> String {
+        try await prepareSession(modelURL: modelURL, languageCode: languageCode)
+    }
+
     func invalidateActiveSession() {
         Task { await terminateSession() }
     }
 }
 
 /// Process supervisor for the bundled arm64 ChengjingNanoWorker executable (Spec §13).
-/// Loads once per round, reuses the same session across previews and final,
-/// and forcefully tears down on cancellation or exit so zero orphan workers remain.
+/// Guarantees:
+/// - `F_SETNOSIGPIPE` + `EPIPE` handling so sudden worker crashes NEVER terminate the host app with SIGPIPE (-13).
+/// - Non-blocking `poll()` with a dedicated cancel wakeup pipe so timeouts abort immediately (never wait on blocked read/write).
+/// - Owned `/dev/null` stderr redirection (with EOF-safe fallback pipe) so zero `fd_monitoring` spin threads leak.
+/// - Monotonic `sessionGeneration` so stale teardowns or cancelled final requests can never kill a newer round's worker.
 public actor NanoWorkerClient: NanoWorkerManaging {
+    public static let defaultHandshakeTimeoutSeconds: TimeInterval = 30.0
+    private static let writeChunkBytes: Int = 65_536
+
     private final class GenerationState: @unchecked Sendable {
         private let lock = NSLock()
         private var value: UInt64 = 0
@@ -176,31 +193,174 @@ public actor NanoWorkerClient: NanoWorkerManaging {
         }
     }
 
+    /// Reference-counted POSIX pipe owner preventing FD reuse races while enabling instant poll() wakeup.
+    private final class SessionTransport: @unchecked Sendable {
+        let generation: UInt64
+        let process: Process
+        let stdinWriteFd: Int32
+        let stdoutReadFd: Int32
+        let wakeReadFd: Int32
+        private var wakeWriteFd: Int32
+        private var stdinPipe: Pipe?
+        private var stdoutPipe: Pipe?
+        private var fallbackStderrPipe: Pipe?
+
+        private let lock = NSLock()
+        private var activeIOCount: Int = 0
+        private var cancelled: Bool = false
+        private var closed: Bool = false
+        private var terminationStarted: Bool = false
+
+        init(
+            generation: UInt64,
+            process: Process,
+            stdinPipe: Pipe,
+            stdoutPipe: Pipe,
+            fallbackStderrPipe: Pipe?
+        ) {
+            self.generation = generation
+            self.process = process
+            self.stdinPipe = stdinPipe
+            self.stdoutPipe = stdoutPipe
+            self.fallbackStderrPipe = fallbackStderrPipe
+            self.stdinWriteFd = stdinPipe.fileHandleForWriting.fileDescriptor
+            self.stdoutReadFd = stdoutPipe.fileHandleForReading.fileDescriptor
+
+            // Prevent fatal SIGPIPE on writes to a dead worker and make pipe I/O non-blocking for poll().
+            Self.configurePipeDescriptor(self.stdinWriteFd, noSigPipe: true)
+            Self.configurePipeDescriptor(self.stdoutReadFd, noSigPipe: false)
+
+            var wakeFds: [Int32] = [-1, -1]
+            if Darwin.pipe(&wakeFds) == 0 {
+                self.wakeReadFd = wakeFds[0]
+                self.wakeWriteFd = wakeFds[1]
+                Self.configurePipeDescriptor(self.wakeReadFd, noSigPipe: false)
+                Self.configurePipeDescriptor(self.wakeWriteFd, noSigPipe: true)
+            } else {
+                self.wakeReadFd = -1
+                self.wakeWriteFd = -1
+            }
+        }
+
+        deinit {
+            closeResourcesIfNeeded()
+        }
+
+        var isCancelled: Bool {
+            lock.withLock { cancelled }
+        }
+
+        func beginIO() -> Bool {
+            lock.withLock {
+                guard !cancelled && !closed else { return false }
+                activeIOCount += 1
+                return true
+            }
+        }
+
+        func endIO() {
+            let shouldClose = lock.withLock { () -> Bool in
+                activeIOCount = max(0, activeIOCount - 1)
+                return cancelled && activeIOCount == 0 && !closed
+            }
+            if shouldClose {
+                closeResourcesIfNeeded()
+            }
+        }
+
+        func requestCancelAndTerminate() {
+            let (shouldStartKill, shouldCloseNow, wFd) = lock.withLock { () -> (Bool, Bool, Int32) in
+                cancelled = true
+                let startKill = !terminationStarted
+                terminationStarted = true
+                let closeNow = (activeIOCount == 0 && !closed)
+                return (startKill, closeNow, wakeWriteFd)
+            }
+
+            // Wake any thread currently blocked inside poll() in < 0.1 ms.
+            if wFd >= 0 {
+                var byte: UInt8 = 1
+                _ = Darwin.write(wFd, &byte, 1)
+            }
+
+            if shouldCloseNow {
+                closeResourcesIfNeeded()
+            }
+
+            if shouldStartKill {
+                let proc = process
+                if proc.isRunning {
+                    proc.terminate()
+                    let pid = proc.processIdentifier
+                    Task.detached(priority: .utility) {
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        if proc.isRunning {
+                            Darwin.kill(pid, SIGKILL)
+                        }
+                    }
+                }
+            }
+        }
+
+        private func closeResourcesIfNeeded() {
+            let (inP, outP, errP, wR, wW) = lock.withLock { () -> (Pipe?, Pipe?, Pipe?, Int32, Int32) in
+                guard !closed else { return (nil, nil, nil, -1, -1) }
+                closed = true
+                let i = stdinPipe
+                let o = stdoutPipe
+                let e = fallbackStderrPipe
+                let rFd = wakeReadFd
+                let wrFd = wakeWriteFd
+                stdinPipe = nil
+                stdoutPipe = nil
+                fallbackStderrPipe = nil
+                wakeWriteFd = -1
+                return (i, o, e, rFd, wrFd)
+            }
+            errP?.fileHandleForReading.readabilityHandler = nil
+            try? inP?.fileHandleForWriting.close()
+            try? outP?.fileHandleForReading.close()
+            try? errP?.fileHandleForReading.close()
+            if wR >= 0 { Darwin.close(wR) }
+            if wW >= 0 { Darwin.close(wW) }
+        }
+
+        private static func configurePipeDescriptor(_ fd: Int32, noSigPipe: Bool) {
+            guard fd >= 0 else { return }
+            let flags = Darwin.fcntl(fd, F_GETFL, 0)
+            if flags >= 0 {
+                _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+            if noSigPipe {
+                _ = Darwin.fcntl(fd, F_SETNOSIGPIPE, 1)
+            }
+        }
+    }
+
     private let helperURLProvider: @Sendable () -> URL?
+    private let clock: ClockProviding
     private let ioQueue = DispatchQueue(label: "local.chengjing.nanoworker.io", qos: .userInitiated)
     private let generationState = GenerationState()
 
-    private var process: Process?
-    private var stdinPipe: Pipe?
-    private var stdoutPipe: Pipe?
-    private var stderrPipe: Pipe?
-    private var sessionGeneration: UInt64 = 0
+    private var activeTransport: SessionTransport?
     private var nextRequestID: UInt64 = 0
     private var activeBackend: String = ""
 
-    public init(helperURLProvider: (@Sendable () -> URL?)? = nil) {
+    public init(
+        helperURLProvider: (@Sendable () -> URL?)? = nil,
+        clock: ClockProviding = SystemClock()
+    ) {
         self.helperURLProvider = helperURLProvider ?? { Self.defaultBundledHelperURL() }
+        self.clock = clock
     }
 
     public static func defaultBundledHelperURL() -> URL? {
         let fm = FileManager.default
-        // Primary: inside .app bundle Contents/Helpers/ChengjingNanoWorker
         let bundleHelper = Bundle.main.bundleURL
             .appendingPathComponent("Contents/Helpers/ChengjingNanoWorker")
         if fm.isExecutableFile(atPath: bundleHelper.path) {
             return bundleHelper
         }
-        // Secondary: sibling of executable (for SwiftPM dev runs)
         if let execURL = Bundle.main.executableURL {
             let sibling = execURL.deletingLastPathComponent().appendingPathComponent("ChengjingNanoWorker")
             if fm.isExecutableFile(atPath: sibling.path) {
@@ -218,6 +378,18 @@ public actor NanoWorkerClient: NanoWorkerManaging {
     }
 
     public func prepareSession(modelURL: URL, languageCode: String) async throws -> String {
+        try await prepareSession(
+            modelURL: modelURL,
+            languageCode: languageCode,
+            timeoutSeconds: Self.defaultHandshakeTimeoutSeconds
+        )
+    }
+
+    public func prepareSession(
+        modelURL: URL,
+        languageCode: String,
+        timeoutSeconds: TimeInterval
+    ) async throws -> String {
         let myGeneration = generationState.advance()
         await terminateSession(ifGenerationAtMost: myGeneration - 1)
 
@@ -242,7 +414,7 @@ public actor NanoWorkerClient: NanoWorkerManaging {
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
 
-        // Redirect stderr to /dev/null instead of an unclosed NSFileHandle readabilityHandler,
+        // Redirect stderr to an owned /dev/null handle instead of an unclosed readabilityHandler,
         // preventing EOF busy-spin threads (100% CPU per finished dictation round).
         let ownedNullStderr = FileHandle(forWritingAtPath: "/dev/null")
         var fallbackErrPipe: Pipe?
@@ -268,35 +440,39 @@ public actor NanoWorkerClient: NanoWorkerManaging {
             try? fallbackErrPipe?.fileHandleForReading.close()
             throw NanoWorkerError.handshakeFailed(error.localizedDescription)
         }
-        // The child process now holds its own duplicated descriptor for /dev/null.
+        // Child holds its own duplicated descriptor for /dev/null.
         try? ownedNullStderr?.close()
 
+        let transport = SessionTransport(
+            generation: myGeneration,
+            process: proc,
+            stdinPipe: inPipe,
+            stdoutPipe: outPipe,
+            fallbackStderrPipe: fallbackErrPipe
+        )
+
         guard generationState.current == myGeneration else {
-            try? inPipe.fileHandleForWriting.close()
-            try? outPipe.fileHandleForReading.close()
-            fallbackErrPipe?.fileHandleForReading.readabilityHandler = nil
-            try? fallbackErrPipe?.fileHandleForReading.close()
-            if proc.isRunning {
-                proc.terminate()
-                let pid = proc.processIdentifier
-                try? await Task.sleep(nanoseconds: 120_000_000)
-                if proc.isRunning {
-                    kill(pid, SIGKILL)
-                }
-            }
+            transport.requestCancelAndTerminate()
             throw NanoWorkerError.cancelled
         }
 
-        self.process = proc
-        self.stdinPipe = inPipe
-        self.stdoutPipe = outPipe
-        self.stderrPipe = fallbackErrPipe
-        self.sessionGeneration = myGeneration
+        self.activeTransport = transport
 
         do {
-            let backend = try await readHandshake(from: outPipe.fileHandleForReading)
-            guard self.sessionGeneration == myGeneration,
-                  generationState.current == myGeneration else {
+            let backend = try await AsyncTimeout.run(
+                seconds: timeoutSeconds,
+                clock: clock,
+                timeoutError: { NanoWorkerError.timedOut },
+                onTimeout: {
+                    transport.requestCancelAndTerminate()
+                },
+                operation: { [ioQueue] in
+                    try await Self.readHandshake(queue: ioQueue, transport: transport)
+                }
+            )
+            guard self.activeTransport?.generation == myGeneration,
+                  generationState.current == myGeneration,
+                  !transport.isCancelled else {
                 await terminateSession(ifGenerationAtMost: myGeneration)
                 throw NanoWorkerError.cancelled
             }
@@ -314,13 +490,13 @@ public actor NanoWorkerClient: NanoWorkerManaging {
         samples: [Float],
         timeoutSeconds: TimeInterval
     ) async throws -> NanoWorkerResponse {
-        guard let proc = process, proc.isRunning,
-              let inHandle = stdinPipe?.fileHandleForWriting,
-              let outHandle = stdoutPipe?.fileHandleForReading else {
+        guard let transport = activeTransport,
+              transport.process.isRunning,
+              !transport.isCancelled else {
             throw NanoWorkerError.processCrashed
         }
 
-        let capturedGeneration = sessionGeneration
+        let capturedGeneration = transport.generation
         nextRequestID += 1
         let reqID = nextRequestID
         let payload = try NanoWorkerWireCodec.encodeRequest(
@@ -331,34 +507,38 @@ public actor NanoWorkerClient: NanoWorkerManaging {
         )
 
         let shouldTerminateOnCancel = (kind == .final)
-        return try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: NanoWorkerResponse.self) { group in
-                group.addTask { [ioQueue] in
+        do {
+            return try await AsyncTimeout.run(
+                seconds: max(0.05, timeoutSeconds),
+                clock: clock,
+                timeoutError: { NanoWorkerError.timedOut },
+                onTimeout: {
+                    // Always wake & tear down a hung worker so ioQueue unblocks immediately
+                    // while leaving any newer generation completely untouched.
+                    transport.requestCancelAndTerminate()
+                },
+                operation: { [ioQueue] in
                     try await Self.exchangeFrame(
                         queue: ioQueue,
-                        inHandle: inHandle,
-                        outHandle: outHandle,
+                        transport: transport,
                         payload: payload,
                         expectedRequestID: reqID
                     )
                 }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: UInt64(max(0.1, timeoutSeconds) * 1_000_000_000))
-                    throw NanoWorkerError.timedOut
-                }
-                guard let first = try await group.next() else {
-                    throw NanoWorkerError.processCrashed
-                }
-                group.cancelAll()
-                return first
-            }
-        } onCancel: {
-            // Never kill the warm worker process when a preview loop cancels upon Enter/finish;
-            // the serial ioQueue lets any ~40ms in-flight preview drain cleanly before `.final` runs!
-            // Cap termination to capturedGeneration so a cancelled final request cannot kill a newer round.
+            )
+        } catch NanoWorkerError.timedOut {
+            await terminateSession(ifGenerationAtMost: capturedGeneration)
+            throw NanoWorkerError.timedOut
+        } catch NanoWorkerError.processCrashed {
+            await terminateSession(ifGenerationAtMost: capturedGeneration)
+            throw NanoWorkerError.processCrashed
+        } catch is CancellationError {
+            // Never kill the warm worker when a preview loop cancels upon Enter/finish;
+            // only terminate when cancelling a `.final` request, capped to capturedGeneration.
             if shouldTerminateOnCancel {
-                Task { await self.terminateSession(ifGenerationAtMost: capturedGeneration) }
+                await terminateSession(ifGenerationAtMost: capturedGeneration)
             }
+            throw NanoWorkerError.cancelled
         }
     }
 
@@ -368,43 +548,33 @@ public actor NanoWorkerClient: NanoWorkerManaging {
     }
 
     public func terminateSession(ifGenerationAtMost maxGeneration: UInt64?) async {
-        if let maxGeneration, sessionGeneration > maxGeneration {
+        guard let transport = activeTransport else { return }
+        if let maxGeneration, transport.generation > maxGeneration {
             return
         }
-
-        let proc = process
-        let inPipe = stdinPipe
-        let outPipe = stdoutPipe
-        let errPipe = stderrPipe
-        process = nil
-        stdinPipe = nil
-        stdoutPipe = nil
-        stderrPipe = nil
+        activeTransport = nil
         activeBackend = ""
-
-        errPipe?.fileHandleForReading.readabilityHandler = nil
-        try? inPipe?.fileHandleForWriting.close()
-        try? outPipe?.fileHandleForReading.close()
-        try? errPipe?.fileHandleForReading.close()
-
-        if let proc, proc.isRunning {
-            proc.terminate()
-            let pid = proc.processIdentifier
-            // Give child brief graceful exit window, then ensure no zombie remains.
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            if proc.isRunning {
-                kill(pid, SIGKILL)
-            }
-        }
+        transport.requestCancelAndTerminate()
     }
 
-    private func readHandshake(from handle: FileHandle) async throws -> String {
+    // MARK: - Non-Blocking Poll I/O
+
+    private static func readHandshake(
+        queue: DispatchQueue,
+        transport: SessionTransport
+    ) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
-            ioQueue.async {
+            queue.async {
+                guard transport.beginIO() else {
+                    continuation.resume(throwing: NanoWorkerError.cancelled)
+                    return
+                }
+                defer { transport.endIO() }
+
                 do {
-                    let header = try Self.readExact(from: handle, count: 12)
+                    let header = try readExact(transport: transport, count: 12)
                     let (status, msgLen) = try NanoWorkerWireCodec.decodeHandshakeHeader(header)
-                    let msgData = msgLen > 0 ? try Self.readExact(from: handle, count: msgLen) : Data()
+                    let msgData = msgLen > 0 ? try readExact(transport: transport, count: msgLen) : Data()
                     let msg = String(data: msgData, encoding: .utf8) ?? ""
                     if status != 0 {
                         continuation.resume(throwing: NanoWorkerError.handshakeFailed(msg))
@@ -420,22 +590,27 @@ public actor NanoWorkerClient: NanoWorkerManaging {
 
     private static func exchangeFrame(
         queue: DispatchQueue,
-        inHandle: FileHandle,
-        outHandle: FileHandle,
+        transport: SessionTransport,
         payload: Data,
         expectedRequestID: UInt64
     ) async throws -> NanoWorkerResponse {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
+                guard transport.beginIO() else {
+                    continuation.resume(throwing: NanoWorkerError.cancelled)
+                    return
+                }
+                defer { transport.endIO() }
+
                 do {
-                    try writeExact(to: inHandle, data: payload)
-                    let header = try readExact(from: outHandle, count: 17)
+                    try writeExact(transport: transport, data: payload)
+                    let header = try readExact(transport: transport, count: 17)
                     let decoded = try NanoWorkerWireCodec.decodeResponseHeader(header)
                     guard decoded.requestID == expectedRequestID else {
                         throw NanoWorkerError.protocolViolation("request_id_mismatch")
                     }
                     let textData = decoded.byteLength > 0
-                        ? try readExact(from: outHandle, count: decoded.byteLength)
+                        ? try readExact(transport: transport, count: decoded.byteLength)
                         : Data()
                     guard let text = String(data: textData, encoding: .utf8) else {
                         throw NanoWorkerError.protocolViolation("invalid_utf8")
@@ -452,15 +627,65 @@ public actor NanoWorkerClient: NanoWorkerManaging {
         }
     }
 
-    private static func writeExact(to handle: FileHandle, data: Data) throws {
-        let fd = handle.fileDescriptor
+    private static func waitForDescriptor(
+        fd: Int32,
+        events: Int16,
+        transport: SessionTransport
+    ) throws {
+        var fds: [pollfd] = [
+            pollfd(fd: fd, events: events, revents: 0),
+            pollfd(fd: transport.wakeReadFd, events: Int16(POLLIN), revents: 0)
+        ]
+        let nfds: nfds_t = transport.wakeReadFd >= 0 ? 2 : 1
+        while true {
+            if transport.isCancelled {
+                throw NanoWorkerError.cancelled
+            }
+            let rc = Darwin.poll(&fds, nfds, transport.wakeReadFd >= 0 ? -1 : 50)
+            if rc < 0 {
+                if errno == EINTR { continue }
+                throw NanoWorkerError.processCrashed
+            }
+            if rc == 0 {
+                continue
+            }
+            if transport.isCancelled {
+                throw NanoWorkerError.cancelled
+            }
+            if nfds == 2 && (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                throw NanoWorkerError.cancelled
+            }
+            if (fds[0].revents & Int16(POLLERR | POLLNVAL)) != 0 {
+                throw NanoWorkerError.processCrashed
+            }
+            if events == Int16(POLLOUT) && (fds[0].revents & Int16(POLLHUP)) != 0 {
+                throw NanoWorkerError.processCrashed
+            }
+            if (fds[0].revents & (events | Int16(POLLHUP))) != 0 {
+                return
+            }
+        }
+    }
+
+    private static func writeExact(transport: SessionTransport, data: Data) throws {
+        let fd = transport.stdinWriteFd
         try data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             var offset = 0
             while offset < data.count {
-                let written = Darwin.write(fd, base.advanced(by: offset), data.count - offset)
+                if transport.isCancelled {
+                    throw NanoWorkerError.cancelled
+                }
+                let remaining = data.count - offset
+                let chunk = min(remaining, writeChunkBytes)
+                let written = Darwin.write(fd, base.advanced(by: offset), chunk)
                 if written < 0 {
                     if errno == EINTR { continue }
+                    if errno == EAGAIN || errno == EWOULDBLOCK {
+                        try waitForDescriptor(fd: fd, events: Int16(POLLOUT), transport: transport)
+                        continue
+                    }
+                    // EPIPE / EBADF / EIO -> clean error, never SIGPIPE crash.
                     throw NanoWorkerError.processCrashed
                 }
                 if written == 0 {
@@ -471,17 +696,24 @@ public actor NanoWorkerClient: NanoWorkerManaging {
         }
     }
 
-    private static func readExact(from handle: FileHandle, count: Int) throws -> Data {
+    private static func readExact(transport: SessionTransport, count: Int) throws -> Data {
         if count == 0 { return Data() }
-        let fd = handle.fileDescriptor
+        let fd = transport.stdoutReadFd
         var buffer = Data(count: count)
         var offset = 0
         try buffer.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             while offset < count {
+                if transport.isCancelled {
+                    throw NanoWorkerError.cancelled
+                }
                 let n = Darwin.read(fd, base.advanced(by: offset), count - offset)
                 if n < 0 {
                     if errno == EINTR { continue }
+                    if errno == EAGAIN || errno == EWOULDBLOCK {
+                        try waitForDescriptor(fd: fd, events: Int16(POLLIN), transport: transport)
+                        continue
+                    }
                     throw NanoWorkerError.processCrashed
                 }
                 if n == 0 {

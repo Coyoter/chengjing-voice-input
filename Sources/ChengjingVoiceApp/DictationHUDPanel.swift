@@ -159,14 +159,17 @@ struct DictationHUDRootView: View {
         let palette = ChengjingPalette.resolved(for: resolvedScheme, highContrast: contrast == .increased)
         VStack(spacing: 0) {
             Spacer(minLength: 0)
-            DictationHUDCardView(
-                state: controller.dictationState,
-                copiedFeedback: controller.hudCopiedFeedback,
-                palette: palette,
-                onCopy: { controller.copyPreservedHUDText() }
-            )
-            .padding(.horizontal, 22)
-            .padding(.bottom, 22)
+            // Unmount card & DottedSpinnerView when idle/hidden so repeatForever animation stops completely (0% idle CPU).
+            if !controller.dictationState.isTrial && controller.dictationState.phase != .idle {
+                DictationHUDCardView(
+                    state: controller.dictationState,
+                    copiedFeedback: controller.hudCopiedFeedback,
+                    palette: palette,
+                    onCopy: { controller.copyPreservedHUDText() }
+                )
+                .padding(.horizontal, 22)
+                .padding(.bottom, 22)
+            }
         }
         .frame(width: 420, height: 225, alignment: .bottom)
         .background(Color.clear)

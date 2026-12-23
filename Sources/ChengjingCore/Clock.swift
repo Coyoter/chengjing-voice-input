@@ -66,3 +66,123 @@ public final class ManualClock: ClockProviding, @unchecked Sendable {
         await Task.yield()
     }
 }
+
+/// Hard-deadline async race helper that returns IMMEDIATELY when the deadline elapses,
+/// even if the underlying operation blocks non-cooperatively (unlike `withThrowingTaskGroup`,
+/// which waits for every cancelled child task to exit before returning).
+public enum AsyncTimeout {
+    private final class ResumeState<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private var continuation: CheckedContinuation<Value, Error>?
+        private var opTask: Task<Void, Never>?
+        private var timerTask: Task<Void, Never>?
+
+        func install(continuation: CheckedContinuation<Value, Error>) {
+            lock.withLock {
+                self.continuation = continuation
+            }
+        }
+
+        func attach(opTask: Task<Void, Never>, timerTask: Task<Void, Never>) {
+            let shouldCancelNow = lock.withLock { () -> Bool in
+                self.opTask = opTask
+                self.timerTask = timerTask
+                return finished
+            }
+            if shouldCancelNow {
+                opTask.cancel()
+                timerTask.cancel()
+            }
+        }
+
+        func complete(with result: Result<Value, Error>, cancelOp: Bool, onFinish: (() -> Void)? = nil) {
+            let (cont, op, timer): (CheckedContinuation<Value, Error>?, Task<Void, Never>?, Task<Void, Never>?) = lock.withLock {
+                guard !finished else { return (nil, nil, nil) }
+                finished = true
+                let c = continuation
+                continuation = nil
+                let o = opTask
+                let t = timerTask
+                opTask = nil
+                timerTask = nil
+                return (c, o, t)
+            }
+            guard let cont else { return }
+            timer?.cancel()
+            if cancelOp {
+                op?.cancel()
+            }
+            onFinish?()
+            switch result {
+            case .success(let value):
+                cont.resume(returning: value)
+            case .failure(let error):
+                cont.resume(throwing: error)
+            }
+        }
+    }
+
+    public static func run<Value: Sendable>(
+        seconds: TimeInterval,
+        clock: ClockProviding = SystemClock(),
+        timeoutError: @escaping @Sendable () -> Error,
+        onTimeout: @escaping @Sendable () -> Void = {},
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        let state = ResumeState<Value>()
+        let timeoutNs = UInt64(max(0.01, seconds) * 1_000_000_000)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                state.install(continuation: continuation)
+
+                let opTask = Task {
+                    do {
+                        let val = try await operation()
+                        state.complete(with: .success(val), cancelOp: false)
+                    } catch {
+                        state.complete(with: .failure(error), cancelOp: false)
+                    }
+                }
+
+                let timerTask = Task {
+                    do {
+                        try await clock.sleep(nanoseconds: timeoutNs)
+                    } catch {
+                        return
+                    }
+                    state.complete(with: .failure(timeoutError()), cancelOp: true, onFinish: onTimeout)
+                }
+
+                state.attach(opTask: opTask, timerTask: timerTask)
+            }
+        } onCancel: {
+            state.complete(with: .failure(CancellationError()), cancelOp: true, onFinish: onTimeout)
+        }
+    }
+
+    private struct InternalTimeoutError: Error {}
+
+    public static func runValue<Value: Sendable>(
+        seconds: TimeInterval,
+        clock: ClockProviding = SystemClock(),
+        timeoutFallback: @escaping @Sendable () -> Value,
+        onTimeout: @escaping @Sendable () -> Void = {},
+        operation: @escaping @Sendable () async -> Value
+    ) async -> Value {
+        do {
+            return try await run(
+                seconds: seconds,
+                clock: clock,
+                timeoutError: { InternalTimeoutError() },
+                onTimeout: onTimeout,
+                operation: {
+                    await operation()
+                }
+            )
+        } catch {
+            return timeoutFallback()
+        }
+    }
+}

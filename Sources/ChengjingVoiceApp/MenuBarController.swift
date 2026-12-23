@@ -29,10 +29,16 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         updateIcon()
     }
 
+    private var lastIconSymbolName: String?
+
     public func updateIcon() {
         guard let button = statusItem.button, let controller else { return }
         let isBusy = controller.dictationState.phase.isBusy || controller.isAnyLocalModelBusy
         let symbolName = isBusy ? "waveform.circle.fill" : "waveform"
+        if symbolName == lastIconSymbolName && button.image != nil {
+            return
+        }
+        lastIconSymbolName = symbolName
         let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: AppMetadata.displayName)
         img?.isTemplate = true
         button.image = img

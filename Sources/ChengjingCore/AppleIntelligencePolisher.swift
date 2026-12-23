@@ -114,8 +114,11 @@ public final class AppleIntelligencePolisher: TextPolishing, @unchecked Sendable
             }
 
             do {
-                let candidate = try await withThrowingTaskGroup(of: String.self) { group in
-                    group.addTask {
+                let candidate = try await AsyncTimeout.run(
+                    seconds: Self.timeoutSeconds,
+                    clock: clock,
+                    timeoutError: { CancellationError() },
+                    operation: {
                         // Fresh independent session per round with low randomness (Spec §15.5).
                         let session = LanguageModelSession(
                             model: .default,
@@ -128,16 +131,7 @@ public final class AppleIntelligencePolisher: TextPolishing, @unchecked Sendable
                         let response = try await session.respond(to: userPayload, options: options)
                         return response.content
                     }
-                    group.addTask {
-                        try await Task.sleep(nanoseconds: UInt64(Self.timeoutSeconds * 1_000_000_000))
-                        throw CancellationError()
-                    }
-                    guard let first = try await group.next() else {
-                        throw CancellationError()
-                    }
-                    group.cancelAll()
-                    return first
-                }
+                )
 
                 let guardResult = TranscriptGuard.validate(
                     source: transcript,

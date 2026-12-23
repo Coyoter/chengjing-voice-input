@@ -642,9 +642,15 @@ public final class AppController: ObservableObject {
             }
         }
 
-        capabilities = updated
+        let capabilitiesChanged = !capabilities.hasSameState(as: updated)
+        if capabilitiesChanged {
+            capabilities = updated
+        }
+        let prevLoginState = loginItemManager.state
         loginItemManager.refresh()
-        onMenuBarStateChanged?()
+        if capabilitiesChanged || loginItemManager.state != prevLoginState {
+            onMenuBarStateChanged?()
+        }
     }
 
     private func refreshAppleSpeechAvailability() async {

@@ -41,6 +41,7 @@ public struct TargetSnapshot: @unchecked Sendable {
     public let providedSelectionAtStart: Bool
     public let initialValue: String?
     public let initialSelectedText: String?
+    public let initialCharacterCount: Int?
     /// Live AXUIElement handle when captured from real macOS Accessibility.
     public let axWindow: AXUIElement?
     public let axElement: AXUIElement?
@@ -56,6 +57,7 @@ public struct TargetSnapshot: @unchecked Sendable {
         providedSelectionAtStart: Bool,
         initialValue: String?,
         initialSelectedText: String? = nil,
+        initialCharacterCount: Int? = nil,
         axWindow: AXUIElement? = nil,
         axElement: AXUIElement? = nil
     ) {
@@ -69,6 +71,7 @@ public struct TargetSnapshot: @unchecked Sendable {
         self.providedSelectionAtStart = providedSelectionAtStart
         self.initialValue = initialValue
         self.initialSelectedText = initialSelectedText
+        self.initialCharacterCount = initialCharacterCount
         self.axWindow = axWindow
         self.axElement = axElement
     }
@@ -79,17 +82,20 @@ public struct TargetReadbackSample: Equatable, Sendable {
     public let selection: UTF16Range?
     public let stringAtExpectedRange: String?
     public let fullValue: String?
+    public let characterCount: Int?
 
     public init(
         checkState: TargetCheckState,
         selection: UTF16Range?,
         stringAtExpectedRange: String?,
-        fullValue: String?
+        fullValue: String?,
+        characterCount: Int? = nil
     ) {
         self.checkState = checkState
         self.selection = selection
         self.stringAtExpectedRange = stringAtExpectedRange
         self.fullValue = fullValue
+        self.characterCount = characterCount
     }
 }
 
@@ -117,6 +123,11 @@ public protocol TargetProbing: Sendable {
     func readbackSample(
         for snapshot: TargetSnapshot,
         expectedRange: UTF16Range?
+    ) async -> TargetReadbackSample
+    func readbackSample(
+        for snapshot: TargetSnapshot,
+        expectedRange: UTF16Range?,
+        isCancelled: @escaping @Sendable () -> Bool
     ) async -> TargetReadbackSample
     /// Attempts a single atomic insertion via macOS Accessibility (`kAXSelectedTextAttribute`)
     /// without touching the system pasteboard. Returns `true` ONLY when insertion is confirmed.
@@ -161,6 +172,14 @@ public extension TargetProbing {
 
     func insertTextAtomicallyViaAccessibility(_ text: String, into snapshot: TargetSnapshot) -> Bool {
         false
+    }
+
+    func readbackSample(
+        for snapshot: TargetSnapshot,
+        expectedRange: UTF16Range?,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> TargetReadbackSample {
+        await readbackSample(for: snapshot, expectedRange: expectedRange)
     }
 }
 
@@ -261,9 +280,16 @@ public protocol AccessibilityBackend: Sendable {
     func isAttributeSettable(_ name: String, of element: AXElementHandle) -> Bool
     func readSelectedTextRange(of element: AXElementHandle) -> AXReadResult<UTF16Range>
     func readBoundedValue(of element: AXElementHandle, maxUTF16Units: Int) -> String?
+    func readCharacterCount(of element: AXElementHandle) -> Int?
     func readStringForRange(_ range: UTF16Range, of element: AXElementHandle) -> String?
     func setSelectedText(_ text: String, of element: AXElementHandle) -> Bool
     func arePhysicalModifiersPressed() -> Bool
+}
+
+public extension AccessibilityBackend {
+    func readCharacterCount(of element: AXElementHandle) -> Int? {
+        nil
+    }
 }
 
 public final class MacOSAccessibilityBackend: AccessibilityBackend, @unchecked Sendable {
@@ -402,6 +428,17 @@ public final class MacOSAccessibilityBackend: AccessibilityBackend, @unchecked S
             return nil
         }
         return str
+    }
+
+    public func readCharacterCount(of element: AXElementHandle) -> Int? {
+        guard let raw = element.rawElement else { return nil }
+        var countRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(raw, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+              let countNum = countRef as? NSNumber,
+              countNum.intValue >= 0 else {
+            return nil
+        }
+        return countNum.intValue
     }
 
     public func readStringForRange(_ range: UTF16Range, of element: AXElementHandle) -> String? {
@@ -1077,36 +1114,48 @@ public final class SystemTargetProber: TargetProbing, @unchecked Sendable {
         for snapshot: TargetSnapshot,
         expectedRange: UTF16Range?
     ) async -> TargetReadbackSample {
+        await readbackSample(for: snapshot, expectedRange: expectedRange, isCancelled: { false })
+    }
+
+    public func readbackSample(
+        for snapshot: TargetSnapshot,
+        expectedRange: UTF16Range?,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> TargetReadbackSample {
         let state = await verifyFocusInternal(
             against: snapshot,
             expectedSelection: nil,
             allowUnchangedOriginalSelection: true,
             ignoreSelectionDrift: true,
             phase: .beforeSubmit,
-            isCancelled: { false }
+            isCancelled: isCancelled
         )
-        guard case .same(let currentSelection) = state,
+        guard !isCancelled(),
+              case .same(let currentSelection) = state,
               let element = snapshot.axElement else {
             return TargetReadbackSample(
                 checkState: state,
                 selection: nil,
                 stringAtExpectedRange: nil,
-                fullValue: nil
+                fullValue: nil,
+                characterCount: nil
             )
         }
 
         let handle = AXElementHandle(rawElement: element)
-        let (rangeString, fullValue): (String?, String?) = await runOnProbeQueue { [self] in
+        let (rangeString, fullValue, charCount): (String?, String?, Int?) = await runOnProbeQueue { [self] in
             let rStr = expectedRange.flatMap { backend.readStringForRange($0, of: handle) }
             let full = backend.readBoundedValue(of: handle, maxUTF16Units: Self.maxReadbackUTF16Units)
-            return (rStr, full)
+            let count = backend.readCharacterCount(of: handle)
+            return (rStr, full, count)
         }
 
         return TargetReadbackSample(
             checkState: .same(selection: currentSelection),
             selection: currentSelection,
             stringAtExpectedRange: rangeString,
-            fullValue: fullValue
+            fullValue: fullValue,
+            characterCount: charCount
         )
     }
 
@@ -1484,6 +1533,7 @@ public final class SystemTargetProber: TargetProbing, @unchecked Sendable {
 
         let initialValue = backend.readBoundedValue(of: element, maxUTF16Units: Self.maxReadbackUTF16Units)
         let selectedText = backend.readStringAttribute(kAXSelectedTextAttribute as String, of: element).value
+        let initialCharCount = backend.readCharacterCount(of: element)
         let effectiveWindow = focusedWindow ?? capturedWindow ?? appHandle
         let hasConcreteWin = (focusedWindow != nil || capturedWindow != nil)
 
@@ -1498,6 +1548,7 @@ public final class SystemTargetProber: TargetProbing, @unchecked Sendable {
             providedSelectionAtStart: selection != nil,
             initialValue: initialValue,
             initialSelectedText: selectedText,
+            initialCharacterCount: initialCharCount,
             axWindow: effectiveWindow.rawElement,
             axElement: element.rawElement
         )

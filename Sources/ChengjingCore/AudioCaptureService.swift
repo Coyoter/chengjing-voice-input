@@ -20,6 +20,11 @@ public protocol AudioCapturing: Sendable {
     ) throws
     func stop()
     func snapshotFloat16kSamples() -> [Float]
+    func clearRecordedSamples()
+}
+
+public extension AudioCapturing {
+    func clearRecordedSamples() {}
 }
 
 /// Downmixes arbitrary N-channel hardware audio (including macOS Aggregate Devices with 3–8+ channels
@@ -358,6 +363,7 @@ public final class AudioCaptureService: AudioCapturing, @unchecked Sendable {
     public func clearRecordedSamples() {
         lock.lock()
         recordedSamples.removeAll(keepingCapacity: false)
+        downmixer.reset()
         lock.unlock()
     }
 

@@ -216,11 +216,16 @@ public final class ModelStore: NSObject, @unchecked Sendable {
             return false
         }
 
-        let result = Self.verifyFile(
-            at: modelFileURL,
-            expectedBytes: expectedBytes,
-            expectedSHA256: expectedSHA256
-        )
+        let result = await withCheckedContinuation { (continuation: CheckedContinuation<Result<Void, ModelStoreError>, Never>) in
+            DispatchQueue.global(qos: .utility).async { [modelFileURL, expectedBytes, expectedSHA256] in
+                let res = Self.verifyFile(
+                    at: modelFileURL,
+                    expectedBytes: expectedBytes,
+                    expectedSHA256: expectedSHA256
+                )
+                continuation.resume(returning: res)
+            }
+        }
 
         switch result {
         case .success:
@@ -450,38 +455,47 @@ public final class ModelStore: NSObject, @unchecked Sendable {
             return .failure(.unexpectedByteLength(actual: actualSize, expected: expectedBytes))
         }
 
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
+        // Open with O_NOFOLLOW to reject symlinks atomically and reuse a single fixed buffer
+        // so peak RAM stays flat (~1 MiB) even when verifying 2.19 GB models.
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        if fd < 0 {
+            if errno == ELOOP {
+                return .failure(.symlinkRejected)
+            }
             return .failure(.filesystemError("open_failed"))
         }
-        defer { try? handle.close() }
+        defer { Darwin.close(fd) }
+
+        let bufferSize = min(hashChunkBytes, 1_048_576) // 1 MiB reused buffer
+        let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
+        defer { rawBuffer.deallocate() }
 
         var hasher = SHA256()
         var totalRead: Int64 = 0
         var checkedMagic = false
 
         while true {
-            let chunk: Data?
-            do {
-                chunk = try handle.read(upToCount: hashChunkBytes)
-            } catch {
+            let n = Darwin.read(fd, rawBuffer, bufferSize)
+            if n < 0 {
+                if errno == EINTR { continue }
                 return .failure(.filesystemError("read_failed"))
             }
-            guard let chunk, !chunk.isEmpty else { break }
+            if n == 0 { break }
 
             if !checkedMagic {
                 checkedMagic = true
-                // GGUF magic bytes: "GGUF" (0x47 0x47 0x55 0x46) when verifying real GGUF,
-                // or reject obvious HTML payloads.
-                if chunk.count >= 4 {
-                    let prefixStr = String(data: chunk.prefix(32), encoding: .utf8)?.lowercased() ?? ""
+                if n >= 4 {
+                    let prefixLen = min(n, 32)
+                    let prefixBytes = UnsafeRawBufferPointer(start: rawBuffer, count: prefixLen)
+                    let prefixStr = String(decoding: prefixBytes, as: UTF8.self).lowercased()
                     if prefixStr.contains("<html") || prefixStr.contains("<!doctype") {
                         return .failure(.htmlOrCorruptedPayload)
                     }
                 }
             }
 
-            hasher.update(data: chunk)
-            totalRead += Int64(chunk.count)
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(start: rawBuffer, count: n))
+            totalRead += Int64(n)
         }
 
         guard totalRead == expectedBytes else {

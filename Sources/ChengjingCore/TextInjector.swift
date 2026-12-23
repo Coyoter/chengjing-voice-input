@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import ApplicationServices
 
 public enum PasteboardSnapshotEligibility: Equatable, Sendable {
     case eligible(PasteboardSnapshot)
@@ -31,6 +32,8 @@ public protocol PasteboardControlling: Sendable {
     /// Overwrites general pasteboard with plain text WITHOUT reading existing contents (used when clipboard
     /// holds un-snapshotable Office/image data so zero bytes of old payload are ever read into memory).
     func writePlainTextWithoutSnapshot(_ text: String) -> Int?
+    /// Same as above, but refuses to overwrite when `expectedChangeCount` is provided and no longer matches.
+    func writePlainTextWithoutSnapshot(_ text: String, expectedChangeCount: Int?) -> Int?
     /// Restores previous snapshot ONLY if pasteboard changeCount still equals heldChangeCount.
     func restoreIfStillHolding(_ snapshot: PasteboardSnapshot, heldChangeCount: Int) -> Bool
     /// Explicit user copy action (e.g. menu bar or HUD Copy button): replaces pasteboard with no auto-restore.
@@ -40,6 +43,13 @@ public protocol PasteboardControlling: Sendable {
 public extension PasteboardControlling {
     func writePlainTextWithoutSnapshot(_ text: String) -> Int? {
         writeTemporaryPlainText(text, expectedChangeCount: currentChangeCount())
+    }
+
+    func writePlainTextWithoutSnapshot(_ text: String, expectedChangeCount: Int?) -> Int? {
+        if let expectedChangeCount, currentChangeCount() != expectedChangeCount {
+            return nil
+        }
+        return writePlainTextWithoutSnapshot(text)
     }
 }
 
@@ -55,6 +65,7 @@ public enum InsertionOutcome: Equatable, Sendable {
     case focusChanged(preservedText: String)
     case targetRejectedOrProtected(preservedText: String)
     case modifiersHeld(preservedText: String)
+    case clipboardChanged(preservedText: String)
     case textNotReceived(preservedText: String)
     case textDisappeared(preservedText: String)
     case partialOrUnconfirmed(preservedText: String)
@@ -81,6 +92,7 @@ public final class SystemPasteboardController: PasteboardControlling, @unchecked
     private let readQueue = DispatchQueue(label: "local.chengjing.pasteboard.read", qos: .userInitiated)
     private let lock = NSLock()
     private var skippedChangeCounts: Set<Int> = []
+    private var isReadInFlight = false
     private let osVersion: OSVersionInfo
 
     public init(osVersion: OSVersionInfo = .current) {
@@ -113,79 +125,147 @@ public final class SystemPasteboardController: PasteboardControlling, @unchecked
             return .bypassToDirectTyping(reason: "previously_skipped_changecount")
         }
 
+        // Prevent piling up unbounded blocked reads on readQueue if a prior source stalled.
+        let acquiredReader = lock.withLock { () -> Bool in
+            if isReadInFlight { return false }
+            isReadInFlight = true
+            return true
+        }
+        guard acquiredReader else {
+            markSkipped(initialChangeCount)
+            return .bypassToDirectTyping(reason: "snapshot_reader_busy")
+        }
+
         // Fast inspection of item count and UTI types WITHOUT resolving data payloads.
         let items = pb.pasteboardItems ?? []
         if items.isEmpty {
+            lock.withLock { isReadInFlight = false }
             return .eligible(PasteboardSnapshot(changeCount: initialChangeCount, isEmpty: true, rawEntries: [:]))
         }
         if items.count > 1 {
+            lock.withLock { isReadInFlight = false }
             markSkipped(initialChangeCount)
             return .bypassToDirectTyping(reason: "multiple_items")
         }
         let itemTypes = Set(items[0].types.map(\.rawValue))
         if itemTypes.isEmpty {
+            lock.withLock { isReadInFlight = false }
             return .eligible(PasteboardSnapshot(changeCount: initialChangeCount, isEmpty: true, rawEntries: [:]))
         }
         if !itemTypes.isSubset(of: Self.allowedPlainTextTypes) {
+            lock.withLock { isReadInFlight = false }
             markSkipped(initialChangeCount)
             return .bypassToDirectTyping(reason: "composite_or_non_plain_text")
         }
 
-        // Background single-queue bounded read with strict 180 ms timeout (Spec §18.2).
-        let readResult: PasteboardSnapshotEligibility = await withTaskGroup(of: PasteboardSnapshotEligibility.self) { group in
-            group.addTask { [readQueue] in
+        // Reject lazy/promised/sender-only flavors before calling `data(forType:)` so deferred
+        // payloads (large editors, remote/cross-device clipboards, Office bridges) never materialize.
+        if Self.clipboardHasPromisedOrSenderOnlyFlavors() {
+            lock.withLock { isReadInFlight = false }
+            markSkipped(initialChangeCount)
+            return .bypassToDirectTyping(reason: "promised_or_deferred_flavor")
+        }
+
+        // Hard 180 ms timeout: returns IMMEDIATELY when deadline fires even if readQueue is still stalled.
+        let readResult: PasteboardSnapshotEligibility = await AsyncTimeout.runValue(
+            seconds: timeoutSeconds,
+            timeoutFallback: {
+                .bypassToDirectTyping(reason: "snapshot_timeout")
+            },
+            onTimeout: { [weak self] in
+                self?.markSkipped(initialChangeCount)
+            },
+            operation: { [weak self, readQueue] in
                 await withCheckedContinuation { continuation in
                     readQueue.async {
-                        let pbInner = NSPasteboard.general
-                        guard pbInner.changeCount == initialChangeCount,
-                              let currentItems = pbInner.pasteboardItems,
-                              currentItems.count == 1 else {
-                            continuation.resume(returning: .bypassToDirectTyping(reason: "changed_during_read"))
-                            return
-                        }
-                        let item = currentItems[0]
-                        var entries: [String: Data] = [:]
-                        var totalBytes = 0
-                        for t in item.types {
-                            if !Self.allowedPlainTextTypes.contains(t.rawValue) {
-                                continuation.resume(returning: .bypassToDirectTyping(reason: "unexpected_type"))
-                                return
+                        defer {
+                            self?.lock.withLock {
+                                self?.isReadInFlight = false
                             }
-                            if let data = item.data(forType: t) {
-                                totalBytes += data.count
-                                if totalBytes > maxBytes {
-                                    continuation.resume(returning: .bypassToDirectTyping(reason: "exceeded_max_bytes"))
-                                    return
+                        }
+                        let result: PasteboardSnapshotEligibility = autoreleasepool {
+                            let pbInner = NSPasteboard.general
+                            guard pbInner.changeCount == initialChangeCount,
+                                  let currentItems = pbInner.pasteboardItems,
+                                  currentItems.count == 1 else {
+                                return .bypassToDirectTyping(reason: "changed_during_read")
+                            }
+                            if Self.clipboardHasPromisedOrSenderOnlyFlavors() {
+                                return .bypassToDirectTyping(reason: "promised_or_deferred_flavor")
+                            }
+                            let item = currentItems[0]
+                            var entries: [String: Data] = [:]
+                            var totalBytes = 0
+                            for t in item.types {
+                                if !Self.allowedPlainTextTypes.contains(t.rawValue) {
+                                    return .bypassToDirectTyping(reason: "unexpected_type")
                                 }
-                                entries[t.rawValue] = data
+                                let chunkOpt: Data? = autoreleasepool { item.data(forType: t) }
+                                if let data = chunkOpt {
+                                    totalBytes += data.count
+                                    if totalBytes > maxBytes {
+                                        return .bypassToDirectTyping(reason: "exceeded_max_bytes")
+                                    }
+                                    entries[t.rawValue] = data
+                                }
                             }
+                            guard pbInner.changeCount == initialChangeCount else {
+                                return .bypassToDirectTyping(reason: "changed_after_read")
+                            }
+                            return .eligible(PasteboardSnapshot(
+                                changeCount: initialChangeCount,
+                                isEmpty: entries.isEmpty,
+                                rawEntries: entries
+                            ))
                         }
-                        guard pbInner.changeCount == initialChangeCount else {
-                            continuation.resume(returning: .bypassToDirectTyping(reason: "changed_after_read"))
-                            return
-                        }
-                        continuation.resume(returning: .eligible(PasteboardSnapshot(
-                            changeCount: initialChangeCount,
-                            isEmpty: entries.isEmpty,
-                            rawEntries: entries
-                        )))
+                        continuation.resume(returning: result)
                     }
                 }
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                return .bypassToDirectTyping(reason: "snapshot_timeout")
-            }
-
-            let first = await group.next() ?? .bypassToDirectTyping(reason: "snapshot_timeout")
-            group.cancelAll()
-            return first
-        }
+        )
 
         if case .bypassToDirectTyping = readResult {
             markSkipped(initialChangeCount)
         }
         return readResult
+    }
+
+    /// Uses Carbon Pasteboard flavor flags (metadata only, zero data read) to detect lazy/promised
+    /// or sender-only representations that could stall or allocate hundreds of MB when read.
+    private static func clipboardHasPromisedOrSenderOnlyFlavors() -> Bool {
+        var pbRef: Pasteboard?
+        let createErr = PasteboardCreate("com.apple.pasteboard.clipboard" as CFString, &pbRef)
+        guard createErr == noErr, let pb = pbRef else {
+            return false
+        }
+        _ = PasteboardSynchronize(pb)
+        var itemCount: Int = 0
+        guard PasteboardGetItemCount(pb, &itemCount) == noErr, itemCount == 1 else {
+            return itemCount > 1
+        }
+        var itemID: PasteboardItemID?
+        guard PasteboardGetItemIdentifier(pb, 1, &itemID) == noErr, let itemID else {
+            return false
+        }
+        var flavorsRef: CFArray?
+        guard PasteboardCopyItemFlavors(pb, itemID, &flavorsRef) == noErr,
+              let flavors = flavorsRef as? [CFString] else {
+            return false
+        }
+        // kPasteboardFlavorSenderOnly = (1 << 0), kPasteboardFlavorPromised = (1 << 9)
+        let riskyMask: PasteboardFlavorFlags = [
+            PasteboardFlavorFlags(rawValue: 1 << 0),
+            PasteboardFlavorFlags(rawValue: 1 << 9)
+        ]
+        for flavor in flavors {
+            var flags: PasteboardFlavorFlags = []
+            if PasteboardGetItemFlavorFlags(pb, itemID, flavor, &flags) == noErr {
+                if !flags.intersection(riskyMask).isEmpty {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     public func writeTemporaryPlainText(_ text: String, expectedChangeCount: Int) -> Int? {
@@ -198,6 +278,16 @@ public final class SystemPasteboardController: PasteboardControlling, @unchecked
 
     public func writePlainTextWithoutSnapshot(_ text: String) -> Int? {
         let pb = NSPasteboard.general
+        _ = pb.prepareForNewContents(with: .currentHostOnly)
+        guard pb.setString(text, forType: .string) else { return nil }
+        return pb.changeCount
+    }
+
+    public func writePlainTextWithoutSnapshot(_ text: String, expectedChangeCount: Int?) -> Int? {
+        let pb = NSPasteboard.general
+        if let expectedChangeCount, pb.changeCount != expectedChangeCount {
+            return nil
+        }
         _ = pb.prepareForNewContents(with: .currentHostOnly)
         guard pb.setString(text, forType: .string) else { return nil }
         return pb.changeCount
@@ -318,6 +408,14 @@ public final class TextInjector: @unchecked Sendable {
     public static let submitSettleDelayShortNs: UInt64 = 120_000_000 // 120 ms
     public static let submitSettleDelayLongNs: UInt64 = 200_000_000 // 200 ms for >80 UTF-16 units
     public static let submitSettleDelayVeryLongNs: UInt64 = 260_000_000 // 260 ms for >500 UTF-16 units
+    public static let pasteConfirmPollDelaysMs: [UInt64] = [60, 100, 160, 240]
+
+    private struct ActiveClipboardSession {
+        let originalSnapshot: PasteboardSnapshot
+        let heldChangeCount: Int
+        let generation: UInt64
+        var restoreTask: Task<Void, Never>?
+    }
 
     private let prober: TargetProbing
     private let pasteboard: PasteboardControlling
@@ -325,7 +423,8 @@ public final class TextInjector: @unchecked Sendable {
     private let clock: ClockProviding
 
     private let restoreLock = NSLock()
-    private var pendingRestores: [(snapshot: PasteboardSnapshot, heldChangeCount: Int, task: Task<Void, Never>)] = []
+    private var nextClipboardGeneration: UInt64 = 0
+    private var activeClipboardSession: ActiveClipboardSession?
 
     public init(
         prober: TargetProbing,
@@ -339,17 +438,36 @@ public final class TextInjector: @unchecked Sendable {
         self.clock = clock
     }
 
-    /// Immediately restores any still-owned temporary clipboard snapshots (e.g. on app quit, Spec §09).
+    /// Immediately restores any still-owned temporary clipboard snapshot (e.g. on app quit, Spec §09).
     public func flushPendingClipboardRestoresImmediately() {
-        restoreLock.lock()
-        let items = pendingRestores
-        pendingRestores.removeAll()
-        restoreLock.unlock()
-
-        for item in items {
-            item.task.cancel()
-            _ = pasteboard.restoreIfStillHolding(item.snapshot, heldChangeCount: item.heldChangeCount)
+        let session = restoreLock.withLock { () -> ActiveClipboardSession? in
+            let s = activeClipboardSession
+            activeClipboardSession = nil
+            return s
         }
+        guard let session else { return }
+        session.restoreTask?.cancel()
+        _ = pasteboard.restoreIfStillHolding(session.originalSnapshot, heldChangeCount: session.heldChangeCount)
+    }
+
+    private func claimInheritedClipboardSessionIfStillHeld() -> (snapshot: PasteboardSnapshot, heldChangeCount: Int)? {
+        let currentCC = pasteboard.currentChangeCount()
+        let result = restoreLock.withLock { () -> (ActiveClipboardSession?, Bool) in
+            guard let s = activeClipboardSession else { return (nil, false) }
+            if currentCC == s.heldChangeCount {
+                activeClipboardSession = nil
+                return (s, true)
+            } else {
+                // User copied something newer; abandon old restore permanently.
+                activeClipboardSession = nil
+                return (s, false)
+            }
+        }
+        result.0?.restoreTask?.cancel()
+        if result.1, let session = result.0 {
+            return (session.originalSnapshot, session.heldChangeCount)
+        }
+        return nil
     }
 
     /// Pure grapheme-safe UTF-16 batch splitter (Spec §18.2, IN08).
@@ -390,6 +508,7 @@ public final class TextInjector: @unchecked Sendable {
             allowUnchangedOriginalSelection: true,
             phase: .beforePaste
         )
+        guard !isCancelled() else { return .cancelled }
         switch preFocus {
         case .same:
             break
@@ -405,78 +524,147 @@ public final class TextInjector: @unchecked Sendable {
         if !(await waitForModifiersReleased(isCancelled: isCancelled)) {
             return isCancelled() ? .cancelled : .modifiersHeld(preservedText: text)
         }
-
-        // 3. Atomic single-shot delivery (NEVER fragments long dictations into 20-char fake keystrokes):
-        //    - Tier 1: Lightweight allowlisted clipboard (plain text, HTML/RTF, URL, Finder file-url) ->
-        //              snapshot -> write -> single ⌘V -> restore after 600 ms.
-        //    - Tier 2: Un-snapshotable clipboard (500 MB Office, screenshots/images, .ask) ->
-        //              NEVER read old payload; try atomic kAXSelectedTextAttribute first (0 clipboard touch).
-        //    - Tier 3: If target doesn't support AX direct write (e.g. Electron/Chrome) ->
-        //              overwrite clipboard without reading old payload -> single atomic ⌘V so speech never stalls.
-        let eligibility = await pasteboard.capturePlainTextSnapshotIfEligible(
-            maxBytes: Self.maxClipboardSnapshotBytes,
-            timeoutSeconds: Self.clipboardSnapshotTimeoutSeconds
-        )
         guard !isCancelled() else { return .cancelled }
 
+        // 3. Atomic single-shot delivery (NEVER fragments long dictations into 20-char fake keystrokes):
+        //    - Inherit pending original clipboard snapshot across rapid consecutive dictations (P1-6).
+        //    - Tier 1: Lightweight allowlisted clipboard -> snapshot -> write -> single ⌘V -> restore after 600 ms.
+        //              If user copies newer content in the snapshot->write gap, NEVER overwrite it (P1-5).
+        //    - Tier 2: Un-snapshotable clipboard (500 MB Office, screenshots/images, promised, .ask) ->
+        //              NEVER read old payload; re-check focus/modifiers/cancel, then try atomic kAXSelectedTextAttribute (P1-9).
+        //    - Tier 3: If target doesn't support AX direct write -> overwrite ONLY if changeCount didn't move
+        //              during our checks -> single atomic ⌘V.
         var deliveredAtomically = false
-        switch eligibility {
-        case .eligible(let pbSnapshot):
+        var deliveredViaConfirmedAXWrite = false
+        var baselineChangeCountForNoSnapshot: Int?
+
+        if let inherited = claimInheritedClipboardSessionIfStillHeld() {
             let postSnapFocus = await prober.verifyFocus(
                 against: snapshot,
                 expectedSelection: snapshot.initialSelection,
                 allowUnchangedOriginalSelection: true,
                 phase: .beforePaste
             )
-            switch postSnapFocus {
-            case .same:
-                break
-            case .changed:
-                return .focusChanged(preservedText: text)
-            case .protectedOrUnauthorized:
-                return .targetRejectedOrProtected(preservedText: text)
-            case .temporarilyUnreadable:
-                return .partialOrUnconfirmed(preservedText: text)
+            guard !isCancelled() else {
+                // Re-arm restore for inherited original snapshot since we didn't paste.
+                scheduleClipboardRestore(snapshot: inherited.snapshot, heldChangeCount: inherited.heldChangeCount)
+                return .cancelled
+            }
+            guard case .same = postSnapFocus else {
+                scheduleClipboardRestore(snapshot: inherited.snapshot, heldChangeCount: inherited.heldChangeCount)
+                return mapFocusFailure(postSnapFocus, text: text)
+            }
+            guard !prober.arePhysicalModifiersPressed() else {
+                scheduleClipboardRestore(snapshot: inherited.snapshot, heldChangeCount: inherited.heldChangeCount)
+                return .modifiersHeld(preservedText: text)
             }
 
-            if let heldChangeCount = pasteboard.writeTemporaryPlainText(text, expectedChangeCount: pbSnapshot.changeCount) {
+            if let heldChangeCount = pasteboard.writeTemporaryPlainText(text, expectedChangeCount: inherited.heldChangeCount) {
+                guard !isCancelled() else {
+                    _ = pasteboard.restoreIfStillHolding(inherited.snapshot, heldChangeCount: heldChangeCount)
+                    return .cancelled
+                }
                 if pasteboard.currentChangeCount() == heldChangeCount && poster.postCommandV(to: snapshot.pid) {
-                    scheduleClipboardRestore(snapshot: pbSnapshot, heldChangeCount: heldChangeCount)
+                    scheduleClipboardRestore(snapshot: inherited.snapshot, heldChangeCount: heldChangeCount)
                     deliveredAtomically = true
                 } else {
-                    _ = pasteboard.restoreIfStillHolding(pbSnapshot, heldChangeCount: heldChangeCount)
+                    _ = pasteboard.restoreIfStillHolding(inherited.snapshot, heldChangeCount: heldChangeCount)
+                    return .partialOrUnconfirmed(preservedText: text)
                 }
+            } else {
+                // User copied new content right as we tried to reuse the previous session -> NEVER overwrite it!
+                return tryAXOrStopForChangedClipboard(text: text, snapshot: snapshot, isCancelled: isCancelled)
             }
+        } else {
+            let preCheckChangeCount = pasteboard.currentChangeCount()
+            let eligibility = await pasteboard.capturePlainTextSnapshotIfEligible(
+                maxBytes: Self.maxClipboardSnapshotBytes,
+                timeoutSeconds: Self.clipboardSnapshotTimeoutSeconds
+            )
+            guard !isCancelled() else { return .cancelled }
 
-        case .bypassToDirectTyping:
-            // Clipboard contains non-allowlisted / heavy / restricted data (e.g. 500 MB Office or screenshot).
-            // Never read its bytes; try native atomic AX insertion first so clipboard stays untouched when possible.
-            if prober.insertTextAtomicallyViaAccessibility(text, into: snapshot) {
-                deliveredAtomically = true
+            switch eligibility {
+            case .eligible(let pbSnapshot):
+                let postSnapFocus = await prober.verifyFocus(
+                    against: snapshot,
+                    expectedSelection: snapshot.initialSelection,
+                    allowUnchangedOriginalSelection: true,
+                    phase: .beforePaste
+                )
+                guard !isCancelled() else { return .cancelled }
+                guard case .same = postSnapFocus else {
+                    return mapFocusFailure(postSnapFocus, text: text)
+                }
+                guard !prober.arePhysicalModifiersPressed() else {
+                    return .modifiersHeld(preservedText: text)
+                }
+
+                if let heldChangeCount = pasteboard.writeTemporaryPlainText(text, expectedChangeCount: pbSnapshot.changeCount) {
+                    guard !isCancelled() else {
+                        _ = pasteboard.restoreIfStillHolding(pbSnapshot, heldChangeCount: heldChangeCount)
+                        return .cancelled
+                    }
+                    if pasteboard.currentChangeCount() == heldChangeCount && poster.postCommandV(to: snapshot.pid) {
+                        scheduleClipboardRestore(snapshot: pbSnapshot, heldChangeCount: heldChangeCount)
+                        deliveredAtomically = true
+                    } else {
+                        _ = pasteboard.restoreIfStillHolding(pbSnapshot, heldChangeCount: heldChangeCount)
+                        return .partialOrUnconfirmed(preservedText: text)
+                    }
+                } else {
+                    // User copied newer content after snapshot -> NEVER fall back to writePlainTextWithoutSnapshot!
+                    return await tryAXOrStopForChangedClipboardAsync(text: text, snapshot: snapshot, isCancelled: isCancelled)
+                }
+
+            case .bypassToDirectTyping:
+                baselineChangeCountForNoSnapshot = preCheckChangeCount
+                // Re-verify focus, modifiers, and cancellation right before AX direct write (P1-9).
+                let axPreFocus = await prober.verifyFocus(
+                    against: snapshot,
+                    expectedSelection: snapshot.initialSelection,
+                    allowUnchangedOriginalSelection: true,
+                    phase: .beforePaste
+                )
+                guard !isCancelled() else { return .cancelled }
+                guard case .same = axPreFocus else {
+                    return mapFocusFailure(axPreFocus, text: text)
+                }
+                guard !prober.arePhysicalModifiersPressed() else {
+                    return .modifiersHeld(preservedText: text)
+                }
+
+                if prober.insertTextAtomicallyViaAccessibility(text, into: snapshot) {
+                    deliveredAtomically = true
+                    deliveredViaConfirmedAXWrite = true
+                }
             }
         }
 
         if !deliveredAtomically {
-            // Re-verify focus once before overwriting pasteboard without reading old payload.
+            // Re-verify focus, modifiers, cancel, AND clipboard changeCount before un-snapshotted overwrite.
             let preOverwriteFocus = await prober.verifyFocus(
                 against: snapshot,
                 expectedSelection: snapshot.initialSelection,
                 allowUnchangedOriginalSelection: true,
                 phase: .beforePaste
             )
-            switch preOverwriteFocus {
-            case .same:
-                break
-            case .changed:
-                return .focusChanged(preservedText: text)
-            case .protectedOrUnauthorized:
-                return .targetRejectedOrProtected(preservedText: text)
-            case .temporarilyUnreadable:
-                return .partialOrUnconfirmed(preservedText: text)
+            guard !isCancelled() else { return .cancelled }
+            guard case .same = preOverwriteFocus else {
+                return mapFocusFailure(preOverwriteFocus, text: text)
+            }
+            guard !prober.arePhysicalModifiersPressed() else {
+                return .modifiersHeld(preservedText: text)
+            }
+            if let expectedCC = baselineChangeCountForNoSnapshot, pasteboard.currentChangeCount() != expectedCC {
+                return .clipboardChanged(preservedText: text)
             }
 
-            guard let heldChangeCount = pasteboard.writePlainTextWithoutSnapshot(text),
-                  pasteboard.currentChangeCount() == heldChangeCount,
+            guard let heldChangeCount = pasteboard.writePlainTextWithoutSnapshot(text, expectedChangeCount: baselineChangeCountForNoSnapshot) else {
+                return .clipboardChanged(preservedText: text)
+            }
+            guard !isCancelled() else { return .cancelled }
+            guard pasteboard.currentChangeCount() == heldChangeCount,
+                  !prober.arePhysicalModifiersPressed(),
                   poster.postCommandV(to: snapshot.pid) else {
                 return .partialOrUnconfirmed(preservedText: text)
             }
@@ -487,8 +675,8 @@ public final class TextInjector: @unchecked Sendable {
             return .insertedOnly
         }
 
-        // 5. Give the target app a brief moment to absorb the atomic paste, then verify focus & modifiers ONLY
-        //    (same app, same window, same input element, no held modifiers, not cancelled).
+        // 5. Wait a brief settle window, verify focus, modifiers, cancellation, AND confirm paste wasn't
+        //    ignored before pressing Return (P0-3). Never retry paste or press Return blindly on failure!
         let settleNs: UInt64
         if text.utf16.count > 500 {
             settleNs = Self.submitSettleDelayVeryLongNs
@@ -503,15 +691,31 @@ public final class TextInjector: @unchecked Sendable {
             return .modifiersHeld(preservedText: text)
         }
 
-        let finalCheck = await prober.verifyFocusBeforeSubmit(against: snapshot, isCancelled: isCancelled)
-        switch finalCheck {
-        case .same:
+        if deliveredViaConfirmedAXWrite {
+            let finalCheck = await prober.verifyFocusBeforeSubmit(against: snapshot, isCancelled: isCancelled)
             guard !isCancelled() else { return .cancelled }
-            guard !prober.arePhysicalModifiersPressed() else {
-                return .modifiersHeld(preservedText: text)
+            switch finalCheck {
+            case .same:
+                guard !prober.arePhysicalModifiersPressed() else {
+                    return .modifiersHeld(preservedText: text)
+                }
+                let posted = poster.postReturnKey(to: snapshot.pid)
+                return posted ? .insertedAndSubmitted : .partialOrUnconfirmed(preservedText: text)
+            case .changed:
+                return .focusChanged(preservedText: text)
+            case .protectedOrUnauthorized:
+                return .targetRejectedOrProtected(preservedText: text)
+            case .temporarilyUnreadable:
+                return .partialOrUnconfirmed(preservedText: text)
             }
-            let posted = poster.postReturnKey(to: snapshot.pid)
-            return posted ? .insertedAndSubmitted : .partialOrUnconfirmed(preservedText: text)
+        }
+
+        let expectedRange = expectedInsertedRange(for: text, snapshot: snapshot)
+        let firstSample = await prober.readbackSample(for: snapshot, expectedRange: expectedRange, isCancelled: isCancelled)
+        guard !isCancelled() else { return .cancelled }
+        switch firstSample.checkState {
+        case .same:
+            break
         case .changed:
             return .focusChanged(preservedText: text)
         case .protectedOrUnauthorized:
@@ -519,6 +723,186 @@ public final class TextInjector: @unchecked Sendable {
         case .temporarilyUnreadable:
             return .partialOrUnconfirmed(preservedText: text)
         }
+
+        var verdict = evaluatePostPasteEvidence(text: text, snapshot: snapshot, sample: firstSample)
+        if verdict != .confirmed {
+            // Poll briefly in case an Electron/Web editor applies large pastes asynchronously.
+            for pollMs in Self.pasteConfirmPollDelaysMs {
+                try? await clock.sleep(nanoseconds: pollMs * 1_000_000)
+                guard !isCancelled() else { return .cancelled }
+                guard !prober.arePhysicalModifiersPressed() else {
+                    return .modifiersHeld(preservedText: text)
+                }
+                let sample = await prober.readbackSample(for: snapshot, expectedRange: expectedRange, isCancelled: isCancelled)
+                guard !isCancelled() else { return .cancelled }
+                switch sample.checkState {
+                case .same:
+                    break
+                case .changed:
+                    return .focusChanged(preservedText: text)
+                case .protectedOrUnauthorized:
+                    return .targetRejectedOrProtected(preservedText: text)
+                case .temporarilyUnreadable:
+                    return .partialOrUnconfirmed(preservedText: text)
+                }
+                verdict = evaluatePostPasteEvidence(text: text, snapshot: snapshot, sample: sample)
+                if verdict == .confirmed {
+                    break
+                }
+            }
+        }
+
+        switch verdict {
+        case .confirmed:
+            guard !isCancelled() else { return .cancelled }
+            guard !prober.arePhysicalModifiersPressed() else {
+                return .modifiersHeld(preservedText: text)
+            }
+            let posted = poster.postReturnKey(to: snapshot.pid)
+            return posted ? .insertedAndSubmitted : .partialOrUnconfirmed(preservedText: text)
+        case .definitelyNotReceived:
+            return .textNotReceived(preservedText: text)
+        case .ambiguous:
+            return .partialOrUnconfirmed(preservedText: text)
+        }
+    }
+
+    private enum PostPasteVerdict: Equatable {
+        case confirmed
+        case definitelyNotReceived
+        case ambiguous
+    }
+
+    /// Balances strict anti-mis-send protection with Electron/Chromium/Slack/LINE/ChatGPT compatibility:
+    /// - When value or character count is observable and strictly unchanged -> `definitelyNotReceived` (NO Return).
+    /// - When text changed and matches inserted text / replacement / cursor advance -> `confirmed`.
+    /// - When target exposes a live non-zero cursor (or native single-line field) and cursor never moved -> `definitelyNotReceived`.
+    /// - When target is a truly opaque custom web editor (`AXValue == nil`, `charCount == nil`, no range string) -> `confirmed` on identical focus.
+    private func evaluatePostPasteEvidence(
+        text: String,
+        snapshot: TargetSnapshot,
+        sample: TargetReadbackSample
+    ) -> PostPasteVerdict {
+        // 1. Check strict sample classification first when observable text exists.
+        if snapshot.initialValue != nil && sample.fullValue != nil {
+            let cls = classifySample(sample, insertedText: text, snapshot: snapshot)
+            switch cls {
+            case .present:
+                return .confirmed
+            case .stillOriginal:
+                return .definitelyNotReceived
+            case .unknown:
+                // Some rich editors normalize/auto-link pasted text so exact diff fails even though paste succeeded.
+                let insertedNorm = Self.normalizeWebValue(text)
+                let currNorm = Self.normalizeWebValue(sample.fullValue ?? "")
+                if let rangeText = sample.stringAtExpectedRange,
+                   !insertedNorm.isEmpty,
+                   Self.normalizeWebValue(rangeText).contains(insertedNorm) {
+                    return .confirmed
+                }
+                if !insertedNorm.isEmpty && currNorm.contains(insertedNorm) {
+                    return .confirmed
+                }
+                if let initSel = snapshot.initialSelection,
+                   let currSel = sample.selection,
+                   currSel.location > initSel.location {
+                    return .confirmed
+                }
+                return .ambiguous
+            }
+        }
+
+        // 2. Document > 16 KB (value skipped for bounds safety): use kAXNumberOfCharactersAttribute integer delta!
+        if let initCount = snapshot.initialCharacterCount,
+           let currCount = sample.characterCount {
+            if currCount == initCount {
+                if let initSel = snapshot.initialSelection,
+                   initSel.length > 0,
+                   snapshot.initialSelectedText == text {
+                    return .confirmed
+                }
+                return .definitelyNotReceived
+            }
+            return .confirmed
+        }
+
+        // 3. Value not observable, check parameterized range readback if supported.
+        if let rangeText = sample.stringAtExpectedRange {
+            let normRange = Self.normalizeWebValue(rangeText)
+            let normText = Self.normalizeWebValue(text)
+            if !normText.isEmpty && normRange == normText {
+                return .confirmed
+            }
+            if !normText.isEmpty && normRange.isEmpty {
+                return .definitelyNotReceived
+            }
+        }
+
+        // 4. Value not observable, check cursor range displacement when target exposes selection.
+        if let initSel = snapshot.initialSelection, let currSel = sample.selection {
+            if currSel.location != initSel.location || currSel.length != initSel.length {
+                return .confirmed
+            }
+            let isNativeSingleLine = (snapshot.role == "AXTextField" || snapshot.role == "AXSearchField" || snapshot.role == "AXComboBox")
+            let hasProvenLiveCursor = initSel.location > 0 || isNativeSingleLine
+            if hasProvenLiveCursor && !text.isEmpty && snapshot.initialSelectedText != text {
+                return .definitelyNotReceived
+            }
+            // Custom web/Electron editors reporting dummy (0,0) with nil AXValue remain compatible.
+            return .confirmed
+        }
+
+        // 5. Completely opaque editor (no AXValue, no characterCount, no range) -> preserve compatibility on strictly unchanged focus.
+        return .confirmed
+    }
+
+    private func mapFocusFailure(_ state: TargetCheckState, text: String) -> InsertionOutcome {
+        switch state {
+        case .changed:
+            return .focusChanged(preservedText: text)
+        case .protectedOrUnauthorized:
+            return .targetRejectedOrProtected(preservedText: text)
+        case .temporarilyUnreadable, .same:
+            return .partialOrUnconfirmed(preservedText: text)
+        }
+    }
+
+    private func tryAXOrStopForChangedClipboard(
+        text: String,
+        snapshot: TargetSnapshot,
+        isCancelled: @Sendable () -> Bool
+    ) -> InsertionOutcome {
+        guard !isCancelled() else { return .cancelled }
+        guard !prober.arePhysicalModifiersPressed() else { return .modifiersHeld(preservedText: text) }
+        if prober.insertTextAtomicallyViaAccessibility(text, into: snapshot) {
+            return .insertedOnly
+        }
+        return .clipboardChanged(preservedText: text)
+    }
+
+    private func tryAXOrStopForChangedClipboardAsync(
+        text: String,
+        snapshot: TargetSnapshot,
+        isCancelled: @Sendable () -> Bool
+    ) async -> InsertionOutcome {
+        guard !isCancelled() else { return .cancelled }
+        let focus = await prober.verifyFocus(
+            against: snapshot,
+            expectedSelection: snapshot.initialSelection,
+            allowUnchangedOriginalSelection: true,
+            phase: .beforePaste
+        )
+        guard !isCancelled() else { return .cancelled }
+        guard case .same = focus else {
+            return mapFocusFailure(focus, text: text)
+        }
+        guard !prober.arePhysicalModifiersPressed() else {
+            return .modifiersHeld(preservedText: text)
+        }
+        if prober.insertTextAtomicallyViaAccessibility(text, into: snapshot) {
+            return .insertedOnly
+        }
+        return .clipboardChanged(preservedText: text)
     }
 
     private func waitForModifiersReleased(isCancelled: @Sendable () -> Bool) async -> Bool {
@@ -844,23 +1228,41 @@ public final class TextInjector: @unchecked Sendable {
         let delayNs = UInt64(Self.clipboardRestoreDelaySeconds * 1_000_000_000)
         let clk = clock
         let pb = pasteboard
+
+        let generation = restoreLock.withLock { () -> UInt64 in
+            activeClipboardSession?.restoreTask?.cancel()
+            nextClipboardGeneration &+= 1
+            return nextClipboardGeneration
+        }
+
         let task = Task { [weak self] in
             do {
                 try await clk.sleep(nanoseconds: delayNs)
             } catch {
                 return
             }
-            _ = pb.restoreIfStillHolding(snapshot, heldChangeCount: heldChangeCount)
-            self?.removePendingRestore(heldChangeCount: heldChangeCount)
+            guard let self else { return }
+            let shouldRestore = self.restoreLock.withLock { () -> Bool in
+                guard let current = self.activeClipboardSession,
+                      current.generation == generation,
+                      current.heldChangeCount == heldChangeCount else {
+                    return false
+                }
+                self.activeClipboardSession = nil
+                return true
+            }
+            if shouldRestore {
+                _ = pb.restoreIfStillHolding(snapshot, heldChangeCount: heldChangeCount)
+            }
         }
-        restoreLock.lock()
-        pendingRestores.append((snapshot, heldChangeCount, task))
-        restoreLock.unlock()
-    }
 
-    private func removePendingRestore(heldChangeCount: Int) {
-        restoreLock.lock()
-        pendingRestores.removeAll { $0.heldChangeCount == heldChangeCount }
-        restoreLock.unlock()
+        restoreLock.withLock {
+            activeClipboardSession = ActiveClipboardSession(
+                originalSnapshot: snapshot,
+                heldChangeCount: heldChangeCount,
+                generation: generation,
+                restoreTask: task
+            )
+        }
     }
 }

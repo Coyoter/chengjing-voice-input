@@ -202,6 +202,10 @@ public final class EphemeralOpenRouterTransport: OpenRouterHTTPTransport, @unche
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
+    deinit {
+        session.invalidateAndCancel()
+    }
+
     public func perform(_ request: URLRequest) async throws -> OpenRouterHTTPResponse {
         guard request.url?.scheme?.lowercased() == "https" else {
             throw URLError(.unsupportedURL)

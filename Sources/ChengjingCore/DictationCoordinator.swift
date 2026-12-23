@@ -120,6 +120,7 @@ public final class DictationCoordinator {
     private var lastSubmittedRoundID: UUID?
     private var isWaitingForInitialFocus = false
     private let focusWaitInterruptFlag = AtomicBoolFlag()
+    private var activeInsertionCancelToken: AtomicBoolFlag?
 
     public init(
         settingsStore: SettingsStore,
@@ -392,11 +393,18 @@ public final class DictationCoordinator {
             }
         }
 
-        // 2. Prepare speech recognizer with 150s preparing timeout (Spec §12).
+        // 2. Prepare speech recognizer with hard 150s preparing timeout (Spec §12).
         let targetAudioFormat: AVAudioFormat
         do {
-            targetAudioFormat = try await withThrowingTaskGroup(of: AVAudioFormat.self) { group in
-                group.addTask { [weak self] in
+            targetAudioFormat = try await AsyncTimeout.run(
+                seconds: Self.preparingTimeoutSeconds,
+                clock: clock,
+                timeoutError: { CancellationError() },
+                onTimeout: { [nanoWorker, appleSpeech] in
+                    nanoWorker.invalidateActiveSession()
+                    Task { await appleSpeech.cancel() }
+                },
+                operation: { [weak self] in
                     guard let self else { throw CancellationError() }
                     switch settings.recognizer {
                     case .cohereNanoQ8, .qwen3Asr17B:
@@ -406,7 +414,8 @@ public final class DictationCoordinator {
                         }
                         _ = try await self.nanoWorker.prepareSession(
                             modelURL: activeStore.installedModelURL,
-                            languageCode: langCode
+                            languageCode: langCode,
+                            timeoutSeconds: Self.preparingTimeoutSeconds
                         )
                         return AudioCaptureService.makeCohereFormat()
 
@@ -432,16 +441,7 @@ public final class DictationCoordinator {
                         }
                     }
                 }
-                group.addTask { [clock] in
-                    try await clock.sleep(nanoseconds: UInt64(Self.preparingTimeoutSeconds * 1_000_000_000))
-                    throw CancellationError()
-                }
-                guard let fmt = try await group.next() else {
-                    throw CancellationError()
-                }
-                group.cancelAll()
-                return fmt
-            }
+            )
         } catch {
             guard isStillActive(roundID: roundID, expectedPhase: .preparing) else { return }
             invalidateCurrentRoundResources()
@@ -603,6 +603,8 @@ public final class DictationCoordinator {
             switch settings.recognizer {
             case .cohereNanoQ8, .qwen3Asr17B:
                 let samples = audioCapture.snapshotFloat16kSamples()
+                // Release PCM buffer immediately once snapshotted so ~19 MB audio is never retained through decode/polish/paste (P2-12).
+                audioCapture.clearRecordedSamples()
                 guard !samples.isEmpty,
                       let langCode = settings.locale.localWorkerLanguageCode(for: settings.recognizer) else {
                     throw NanoWorkerError.inferenceFailed("empty_audio")
@@ -623,6 +625,7 @@ public final class DictationCoordinator {
                 finalSourceText = TranscriptNormalizer.normalize(response.text, locale: settings.locale)
 
             case .appleSpeech:
+                audioCapture.clearRecordedSamples()
                 let raw = try await appleSpeech.finish(timeoutSeconds: Self.appleFinalTimeoutSeconds)
                 guard isStillActive(roundID: roundID, expectedPhase: .finishing) else { return }
                 finalSourceText = TranscriptNormalizer.normalize(raw, locale: settings.locale)
@@ -631,6 +634,11 @@ public final class DictationCoordinator {
             guard isStillActive(roundID: roundID, expectedPhase: .finishing) else { return }
             invalidateCurrentRoundResources()
             showNotice(message: "語音辨識結果遭截斷，已停止輸入，請再試一次。", preservedText: nil)
+            return
+        } catch AppleSpeechError.bufferOverflow {
+            guard isStillActive(roundID: roundID, expectedPhase: .finishing) else { return }
+            invalidateCurrentRoundResources()
+            showNotice(message: "語音資料緩衝已滿，已停止輸入，請再試一次。", preservedText: nil)
             return
         } catch {
             guard isStillActive(roundID: roundID, expectedPhase: .finishing) else { return }
@@ -823,6 +831,8 @@ public final class DictationCoordinator {
             showNotice(message: "此欄位受保護，無法聽寫。", preservedText: preserved)
         case .modifiersHeld(let preserved):
             showNotice(message: "按鍵尚未放開，已停止自動輸入。", preservedText: preserved)
+        case .clipboardChanged(let preserved):
+            showNotice(message: "剪貼簿內容已變更，文字已保留。", preservedText: preserved)
         case .textNotReceived(let preserved):
             showNotice(message: "原輸入框沒有收到文字。", preservedText: preserved)
         case .textDisappeared(let preserved):
@@ -856,22 +866,16 @@ public final class DictationCoordinator {
         settings: AppSettings,
         timeoutSeconds: TimeInterval
     ) async -> PolishResult {
-        await withTaskGroup(of: PolishResult.self) { group in
-            group.addTask {
+        await AsyncTimeout.runValue(
+            seconds: timeoutSeconds,
+            clock: clock,
+            timeoutFallback: {
+                PolishResult(adoptedCandidate: false, text: transcript, error: .networkOrTimeout)
+            },
+            operation: {
                 await polisher.polish(transcript: transcript, settings: settings)
             }
-            group.addTask { [clock] in
-                do {
-                    try await clock.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                } catch {
-                    return PolishResult(adoptedCandidate: false, text: transcript, error: .networkOrTimeout)
-                }
-                return PolishResult(adoptedCandidate: false, text: transcript, error: .networkOrTimeout)
-            }
-            let first = await group.next() ?? PolishResult(adoptedCandidate: false, text: transcript, error: .networkOrTimeout)
-            group.cancelAll()
-            return first
-        }
+        )
     }
 
     private func runInsertionWithTimeout(
@@ -880,13 +884,22 @@ public final class DictationCoordinator {
         target: TargetSnapshot,
         submitReturn: Bool
     ) async -> InsertionOutcome {
+        let cancelToken = AtomicBoolFlag()
+        activeInsertionCancelToken = cancelToken
         let isRoundCancelled: @Sendable () -> Bool = { [weak self] in
-            // Evaluated inside Task; MainActor state checked via Task.isCancelled too.
-            Task.isCancelled || self == nil
+            cancelToken.get() || Task.isCancelled || self == nil
         }
 
-        return await withTaskGroup(of: InsertionOutcome.self) { group in
-            group.addTask { [textInjector] in
+        let outcome = await AsyncTimeout.runValue(
+            seconds: Self.insertingTimeoutSeconds,
+            clock: clock,
+            timeoutFallback: {
+                .partialOrUnconfirmed(preservedText: text)
+            },
+            onTimeout: {
+                cancelToken.set(true)
+            },
+            operation: { [textInjector] in
                 await textInjector.deliver(
                     text: text,
                     to: target,
@@ -894,18 +907,11 @@ public final class DictationCoordinator {
                     isCancelled: isRoundCancelled
                 )
             }
-            group.addTask { [clock] in
-                do {
-                    try await clock.sleep(nanoseconds: UInt64(Self.insertingTimeoutSeconds * 1_000_000_000))
-                } catch {
-                    return .cancelled
-                }
-                return .partialOrUnconfirmed(preservedText: text)
-            }
-            let first = await group.next() ?? .partialOrUnconfirmed(preservedText: text)
-            group.cancelAll()
-            return first
+        )
+        if activeInsertionCancelToken === cancelToken {
+            activeInsertionCancelToken = nil
         }
+        return outcome
     }
 
     private func startListeningTimer(roundID: UUID) {
@@ -1008,6 +1014,8 @@ public final class DictationCoordinator {
         isPreviewInFlight = false
         isWaitingForInitialFocus = false
         setFocusWaitInterrupted(true)
+        activeInsertionCancelToken?.set(true)
+        activeInsertionCancelToken = nil
 
         roundTask?.cancel()
         roundTask = nil
@@ -1017,6 +1025,7 @@ public final class DictationCoordinator {
         previewTask = nil
 
         audioCapture.stop()
+        audioCapture.clearRecordedSamples()
         nanoWorker.invalidateActiveSession()
         Task { [appleSpeech] in
             await appleSpeech.cancel()

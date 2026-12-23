@@ -98,6 +98,21 @@ public struct CapabilitySnapshot: Equatable, Sendable {
             return false
         }
     }
+
+    /// Compares all semantic capability fields excluding `checkedAt` so polling timers
+    /// avoid triggering redundant SwiftUI view invalidations when nothing changed.
+    public func hasSameState(as other: CapabilitySnapshot) -> Bool {
+        osVersion == other.osVersion &&
+        microphone == other.microphone &&
+        crossAppScope == other.crossAppScope &&
+        hasAnyCrossAppGrant == other.hasAnyCrossAppGrant &&
+        currentTargetAllowed == other.currentTargetAllowed &&
+        eventTapHealth == other.eventTapHealth &&
+        inputMonitoringGranted == other.inputMonitoringGranted &&
+        frontmostBundleID == other.frontmostBundleID &&
+        frontmostPID == other.frontmostPID &&
+        frontmostIsSelf == other.frontmostIsSelf
+    }
 }
 
 public protocol CapabilityChecking: Sendable {

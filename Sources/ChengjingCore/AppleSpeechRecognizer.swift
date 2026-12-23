@@ -116,7 +116,29 @@ public enum AppleSpeechError: Error, Equatable, Sendable {
     case assetDownloadFailed
     case noCompatibleAudioFormat
     case recognizerFailed(String)
+    case bufferOverflow
     case timedOut
+}
+
+/// Thread-safe bounded buffer overflow tracker for Apple Speech audio streaming.
+/// Prevents unbounded memory growth without silently returning truncated transcripts.
+public struct BoundedSpeechStreamPolicy: Sendable {
+    public static let defaultMaxBufferedChunks = 256 // ~5-6s of audio buffers at typical tap sizes
+
+    public let maxBufferedChunks: Int
+    public private(set) var didOverflow = false
+
+    public init(maxBufferedChunks: Int = defaultMaxBufferedChunks) {
+        self.maxBufferedChunks = max(1, maxBufferedChunks)
+    }
+
+    public mutating func recordYieldResult(dropped: Bool) -> Bool {
+        if dropped {
+            didOverflow = true
+            return false
+        }
+        return !didOverflow
+    }
 }
 
 public protocol AppleSpeechRecognizing: Sendable {
@@ -136,7 +158,23 @@ public protocol AppleSpeechRecognizing: Sendable {
 /// Native macOS 26+ on-device SpeechAnalyzer + SpeechTranscriber adapter (Spec §14).
 /// Never falls back to legacy cloud SFSpeechRecognizer.
 public actor AppleSpeechRecognizer: AppleSpeechRecognizing {
-    private var activeSession: AnyObject?
+    private final class SessionBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: AnyObject?
+
+        var current: AnyObject? {
+            lock.withLock { value }
+        }
+
+        func set(_ session: AnyObject?) {
+            lock.withLock { value = session }
+        }
+    }
+
+    private let sessionBox = SessionBox()
+    private var activeSession: AnyObject? {
+        didSet { sessionBox.set(activeSession) }
+    }
 
     public init() {}
 
@@ -242,12 +280,9 @@ public actor AppleSpeechRecognizer: AppleSpeechRecognizing {
     }
 
     public nonisolated func appendBuffer(_ buffer: AVAudioPCMBuffer) {
-        Task { await self._appendBuffer(buffer) }
-    }
-
-    private func _appendBuffer(_ buffer: AVAudioPCMBuffer) {
+        // Push synchronously in exact audio callback order — zero per-buffer Task allocation or reordering.
         #if canImport(Speech)
-        if #available(macOS 26.0, *), let session = activeSession as? ModernSpeechSession {
+        if #available(macOS 26.0, *), let session = sessionBox.current as? ModernSpeechSession {
             session.yield(buffer)
         }
         #endif
@@ -299,6 +334,8 @@ private final class ModernSpeechSession: @unchecked Sendable {
     private let inputContinuation: AsyncStream<AnalyzerInput>.Continuation
     private let mergerLock = NSLock()
     private var merger = SpeechSegmentMerger()
+    private let stateLock = NSLock()
+    private var policy = BoundedSpeechStreamPolicy()
     private var consumerTask: Task<Void, Error>?
     private var isEnded = false
 
@@ -307,7 +344,11 @@ private final class ModernSpeechSession: @unchecked Sendable {
         self.transcriber = transcriber
         self.analyzer = analyzer
         var cont: AsyncStream<AnalyzerInput>.Continuation!
-        self.inputStream = AsyncStream<AnalyzerInput>(bufferingPolicy: .unbounded) { c in
+        // Bounded buffer prevents runaway memory if SpeechAnalyzer stalls;
+        // if any buffer is dropped, `policy.didOverflow` forces an explicit error rather than truncated text.
+        self.inputStream = AsyncStream<AnalyzerInput>(
+            bufferingPolicy: .bufferingOldest(BoundedSpeechStreamPolicy.defaultMaxBufferedChunks)
+        ) { c in
             cont = c
         }
         self.inputContinuation = cont
@@ -344,27 +385,60 @@ private final class ModernSpeechSession: @unchecked Sendable {
     }
 
     func yield(_ buffer: AVAudioPCMBuffer) {
-        guard !isEnded else { return }
-        inputContinuation.yield(AnalyzerInput(buffer: buffer))
+        let shouldSend = stateLock.withLock { !isEnded && !policy.didOverflow }
+        guard shouldSend else { return }
+
+        let result = inputContinuation.yield(AnalyzerInput(buffer: buffer))
+        let overflowedNow: Bool
+        switch result {
+        case .dropped:
+            overflowedNow = stateLock.withLock {
+                _ = policy.recordYieldResult(dropped: true)
+                isEnded = true
+                return true
+            }
+        case .enqueued, .terminated:
+            overflowedNow = false
+        @unknown default:
+            overflowedNow = false
+        }
+        if overflowedNow {
+            inputContinuation.finish()
+        }
     }
 
     func finish(timeoutSeconds: TimeInterval) async throws -> String {
-        isEnded = true
+        let didOverflow = stateLock.withLock { () -> Bool in
+            isEnded = true
+            return policy.didOverflow
+        }
         inputContinuation.finish()
 
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
+        if didOverflow {
+            consumerTask?.cancel()
+            await analyzer.cancelAndFinishNow()
+            throw AppleSpeechError.bufferOverflow
+        }
+
+        try await AsyncTimeout.run(
+            seconds: max(0.5, timeoutSeconds),
+            timeoutError: { AppleSpeechError.timedOut },
+            onTimeout: { [weak self] in
+                guard let self else { return }
+                self.consumerTask?.cancel()
+                Task { await self.analyzer.cancelAndFinishNow() }
+            },
+            operation: {
                 try await self.analyzer.finalizeAndFinishThroughEndOfInput()
                 if let task = self.consumerTask {
                     try await task.value
                 }
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(max(0.5, timeoutSeconds) * 1_000_000_000))
-                throw AppleSpeechError.timedOut
-            }
-            _ = try await group.next()
-            group.cancelAll()
+        )
+
+        let postOverflow = stateLock.withLock { policy.didOverflow }
+        if postOverflow {
+            throw AppleSpeechError.bufferOverflow
         }
 
         let finalText = mergerLock.withLock { merger.finalizedOnlyText }
@@ -372,7 +446,9 @@ private final class ModernSpeechSession: @unchecked Sendable {
     }
 
     func cancel() async {
-        isEnded = true
+        stateLock.withLock {
+            isEnded = true
+        }
         inputContinuation.finish()
         consumerTask?.cancel()
         await analyzer.cancelAndFinishNow()
