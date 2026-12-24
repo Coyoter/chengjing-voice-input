@@ -1,9 +1,9 @@
-# 澄境語音輸入法 — 驗收測試報告（Spec 1.0，App v1.2.3）
+# 澄境語音輸入法 — 驗收測試報告（Spec 1.0，App v1.2.4）
 
 本報告依規格第 20–23 節與 63 項驗收案例逐一紀錄實測狀態，並嚴格區分：
 
 - **真機通過**：於本機 Apple Silicon（`arm64`）、macOS 27.4 實機執行 Release 產物或真實網路／系統檢查通過。
-- **模擬通過**：透過確定性單元測試（`./Scripts/run-tests.sh`，共 74 項測試、0 失敗）以注入時鐘、假焦點／假 AX 後端、假剪貼簿與網路替身驗證核心行為。
+- **模擬通過**：透過確定性單元測試（`./Scripts/run-tests.sh`，共 77 項測試、0 失敗）以注入時鐘、假焦點／假 AX 後端、假剪貼簿與網路替身驗證核心行為。
 - **尚待真機驗證**：需實際授予系統麥克風／跨 App 輔助使用權限、真實麥克風口述、macOS 15.x 實機或使用者個人付費 OpenRouter 金鑰方能完成之項目（遵循規格不代替使用者授與系統隱私權限、不註冊登入項目、不要求交付個人金鑰之原則）。
 
 ---
@@ -18,10 +18,11 @@
 | 弱連結檢查 | `Speech.framework`、`FoundationModels.framework` 皆為 `LC_LOAD_WEAK_DYLIB` |
 | 推論輔助程式 | `ChengjingNanoWorker`（`arm64`，`minos 15.0`，`transcribe.cpp` 0.6.0 commit `fcdf11c`，Metal 內嵌，自檢 `ok status=0 metal=1`） |
 | 簽章與封裝 | 本機 ad-hoc 簽章（`-`）由內往外通過 `codesign --verify --deep --strict`；未經 Apple 公證 |
-| 封裝檔 SHA-256 | `ba5d0171c76da0c980624064bcf4756e9fc8bfbc744989a4e60fdc3b37d49b9b`（`ChengjingVoice-1.2.3-arm64.zip`） |
+| 封裝檔 SHA-256 | `68e3855a15da4b6355f35bb6a18bf110793a36b342902218b246a8b6488dc571`（`ChengjingVoice-1.2.4-arm64.zip`） |
 | 視覺 @2x 截圖與 sRGB | `1520 × 1092 px`，淺／深色 `paper`、`card`、`mint` 純色區最大 sRGB 通道誤差 **0**（門檻 ≤ 2） |
 | 公開目錄實連檢查 | `GET https://openrouter.ai/api/v1/models` 即時取回 475 筆公開模型；三家出廠示例 ID 均存在於目前目錄 |
-| 自動化測試套件 | `./Scripts/run-tests.sh`：**74 / 74 通過，0 失敗**（8.12 秒） |
+| 自動化測試套件 | `./Scripts/run-tests.sh`：**77 / 77 通過，0 失敗**（8.28 秒） |
+| v1.2.4 回歸修復 | 分離 `AsyncTimeout.run` 的 `onCancel` 與 `onTimeout`（修正取消進行中 `.preview` 時誤殺暖機 `ChengjingNanoWorker` 導致「沒有聽到完整語音」），新增 `.final` 遇 `processCrashed` 單次自動重建重試；放寬空白／僅佔位文字（`AXPlaceholderValue`）Electron／Chromium `AXTextArea` 的貼上後確認，優先採納所有正向證據並保留非空草稿與原生單行欄位防誤送保護，另新增零文字內容貼上診斷日誌 |
 | 深度穩定性與待機 0% CPU 修復（v1.2.3） | 完成 P0-1（`F_SETNOSIGPIPE` + `EPIPE`，20 次崩潰寫入 3.2 MB 不閃退）、P0-2（`AsyncTimeout` + `wakePipe`/`poll()`，0.20–0.25s 硬逾時準時返回且 10 次無回應後恢復）、P0-3（貼上失敗／>16 KB 字數不變／活游標凍結絕不送出 Enter；不透明網頁編輯器維持相容）、P0-4（每次等待與寫入／貼上／送出前同步檢查取消令牌）、P1-5（新複製內容絕不覆蓋）、P1-6（50 次連續輸入繼承最初原始剪貼簿）、P1-7（180 ms 硬逾時＋單一讀取上限）、P1-8（Carbon `PasteboardGetItemFlavorFlags` 零讀取略過 `promised`/`senderOnly`＋`autoreleasepool`）、P1-9（AX 直寫前重驗焦點與修飾鍵）、P2-10（POSIX `O_NOFOLLOW` + 1 MiB 重用緩衝，64 MiB 驗證增量由 `+64.2 MiB` 降至 `+0.81 MiB`）、P2-11（Apple Speech 256 塊有界緩衝與溢位錯誤）、P2-12（300 回合 `clearRecordedSamples` 呼叫 701 次，FD `4→4`、RSS `+0.7 MiB`），以及 50 次真實 Worker 循環 FD `4→4`；待機移除隱藏浮窗無限旋轉動畫與 1 Hz 無意義重繪 |
 | 喚醒穩定度與 CPU 空轉修復（v1.2.2） | 實機取樣（`sample 30537`）確認 6 條 `NSFileHandle.fd_monitoring` 執行緒於 `NanoWorkerClient.swift:209` EOF 空轉占用 377%–404% CPU；改以獨立 `/dev/null` 重導 `stderr`（及後備 EOF 清除／關閉）、於 `NanoWorkerClient` 加入世代計數防止舊 `terminateSession()` 誤殺新回合握手、加入 `captureInFlight` 防止遲到 `onWaitingForFocus` 誤取消，並於 `EventTapManager` 正常事件到達時重置逾時累計（新增 2 項回歸測試全數通過） |
 | 通用 AX 焦點恢復與五段檢查點（v1.2.1） | 實作 `AccessibilityBackend` 與非阻塞探測佇列：正常取得焦點時 0 延遲立即聽寫；遇到 `-25212`／`-25204` 時依目標 App 支援程度通用嘗試 `AXManualAccessibility`（支援或 `-25205` 略過）與 `AXEnhancedUserInterface`（即使寫入回傳 `-25208` 仍一律重讀確認），最多等待約 6 秒並於浮窗顯示「正在確認輸入框」；點擊、按鍵、切窗、換 App 或按 `Esc` 立即中斷；全流程五段檢查點皆支援暫時不可讀恢復與持續不可讀拒送；新增不含任何文字內容的 JSONL 診斷日誌（9 項新單元測試全數通過） |

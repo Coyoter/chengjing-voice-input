@@ -799,4 +799,305 @@ final class StabilityRegressionTests: XCTestCase {
         print(String(format: "[SOAK-WORKER-50] fd: %d -> %d", fdBefore, fdAfter))
         XCTAssertLessThanOrEqual(fdAfter - fdBefore, 6, "FD leak after 50 worker rounds: \(fdBefore) -> \(fdAfter)")
     }
+
+    // v1.2.4 regression: cancelling an in-flight `.preview` MUST NOT kill the warm worker process
+    // (AsyncTimeout.run previously invoked `onTimeout` inside `onCancel`), AND a multi-chunk 10s final
+    // PCM payload (>64 KB pipe buffer) must succeed immediately afterward on the same worker!
+    func testV124_CancelInFlightPreviewDoesNotKillWorkerAndLongFinalSucceeds() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("v124-preview-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let modelURL = dir.appendingPathComponent("fake.gguf")
+        try Data("GGUF".utf8).write(to: modelURL)
+
+        let helperURL = dir.appendingPathComponent("preview-and-final-worker.py")
+        let script = """
+        #!/usr/bin/env python3
+        import sys, struct, time
+        msg = b"MTL0"
+        sys.stdout.buffer.write(struct.pack("<IHHI", 0x434A5631, 1, 0, len(msg)) + msg)
+        sys.stdout.buffer.flush()
+        def read_exact(n):
+            chunks = []
+            got = 0
+            while got < n:
+                b = sys.stdin.buffer.read(n - got)
+                if not b:
+                    return None
+                chunks.append(b)
+                got += len(b)
+            return b"".join(chunks)
+        while True:
+            hdr = read_exact(18)
+            if hdr is None:
+                break
+            ver, req_id, kind, lang_len, n_samples = struct.unpack("<IQBBI", hdr)
+            if lang_len > 0:
+                if read_exact(lang_len) is None:
+                    break
+            if n_samples > 0:
+                if read_exact(n_samples * 4) is None:
+                    break
+            if kind == 1: # preview takes ~250ms so caller cancels mid-flight
+                time.sleep(0.25)
+                out = "預覽".encode("utf-8")
+            else: # final
+                out = f"完整長句:{n_samples}".encode("utf-8")
+            sys.stdout.buffer.write(struct.pack("<IQBI", 1, req_id, 0, len(out)) + out)
+            sys.stdout.buffer.flush()
+        """
+        try Data(script.utf8).write(to: helperURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperURL.path)
+
+        let client = NanoWorkerClient(helperURLProvider: { helperURL })
+        _ = try await client.prepareSession(modelURL: modelURL, languageCode: "zh")
+
+        let previewSamples = [Float](repeating: 0.05, count: 64_000) // 4s = 256 KB
+        let previewTask = Task {
+            try await client.transcribe(
+                kind: .preview,
+                languageCode: "zh",
+                samples: previewSamples,
+                timeoutSeconds: 8.0
+            )
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        previewTask.cancel()
+        _ = try? await previewTask.value
+
+        // Immediately send 10s (160,000 samples = 640 KB, > pipe buffer) `.final` on the SAME warm worker.
+        let tenSecondSamples = [Float](repeating: 0.05, count: 160_000)
+        let finalResp = try await client.transcribe(
+            kind: .final,
+            languageCode: "zh",
+            samples: tenSecondSamples,
+            timeoutSeconds: 5.0
+        )
+        XCTAssertEqual(finalResp.status, .ok)
+        XCTAssertEqual(finalResp.text, "完整長句:160000")
+        await client.terminateSession()
+    }
+
+    // v1.2.4 regression: if a genuine preview timeout or transient crash ended the worker before `.final`,
+    // DictationCoordinator respawns once and retries `.final` with the captured audio instead of failing.
+    @MainActor
+    func testV124_CoordinatorRecoversOnceIfFinalHitsProcessCrashed() async throws {
+        final class RecoveringOnceWorker: NanoWorkerManaging, @unchecked Sendable {
+            private let lock = NSLock()
+            var prepareCalls = 0
+            var finalCalls = 0
+            func prepareSession(modelURL: URL, languageCode: String) async throws -> String {
+                lock.withLock { prepareCalls += 1 }
+                return "MTL0"
+            }
+            func transcribe(kind: NanoWorkerRequestKind, languageCode: String, samples: [Float], timeoutSeconds: TimeInterval) async throws -> NanoWorkerResponse {
+                if kind == .preview {
+                    return NanoWorkerResponse(requestID: 1, status: .ok, text: "預覽")
+                }
+                let attempt = lock.withLock { () -> Int in
+                    finalCalls += 1
+                    return finalCalls
+                }
+                if attempt == 1 {
+                    throw NanoWorkerError.processCrashed
+                }
+                return NanoWorkerResponse(requestID: 2, status: .ok, text: "恢復成功")
+            }
+            func terminateSession() async {}
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("v124-recover-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let modelURL = dir.appendingPathComponent("nano.gguf")
+        let modelData = Data("GGUF".utf8)
+        try modelData.write(to: modelURL)
+        let modelStore = ModelStore(
+            modelFileURL: modelURL,
+            expectedBytes: Int64(modelData.count),
+            expectedSHA256: "0",
+            diskChecker: MockDiskChecker(bytes: 1_000_000_000)
+        )
+        let settingsStore = SettingsStore(fileURL: dir.appendingPathComponent("settings.json"))
+        settingsStore.update { $0.submitOnEnter = true; $0.polisher = .off }
+
+        let audio = TrackingAudioCapture()
+        let worker = RecoveringOnceWorker()
+        let snap = TargetSnapshot(
+            pid: 8888, bundleID: "com.google.antigravity",
+            windowIdentity: AnyHashable("w"), elementIdentity: AnyHashable("e"),
+            role: "AXTextArea", initialSelection: UTF16Range(location: 0, length: 0),
+            providedSelectionAtStart: true, initialValue: ""
+        )
+        let prober = FakeTargetProber()
+        prober.captureResult = .success(snap)
+        prober.defaultFocus = .same(selection: snap.initialSelection)
+        let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "test"))
+        let poster = FakeEventPoster()
+        let clock = DelayedFlagClock()
+        let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: clock)
+        let polisher = DelayedPolisher(delayNs: 0, result: PolishResult(adoptedCandidate: false, text: ""))
+
+        let coord = DictationCoordinator(
+            settingsStore: settingsStore,
+            modelStore: modelStore,
+            nanoWorker: worker,
+            appleSpeech: FakeAppleSpeech(),
+            audioCapture: audio,
+            targetProber: prober,
+            textInjector: injector,
+            openRouterPolisher: polisher,
+            applePolisher: polisher,
+            recentTextStore: RecentTextStore(clock: clock),
+            clock: clock
+        )
+
+        coord.startExternalDictation()
+        for _ in 0..<10 where coord.uiState.phase != .listening { await Task.yield() }
+        coord.handleGestureAction(.finishAndSubmit)
+        for _ in 0..<50 where coord.uiState.phase != .idle && coord.uiState.phase != .notice {
+            try await Task.sleep(nanoseconds: 500_000)
+        }
+        XCTAssertEqual(worker.prepareCalls, 2)
+        XCTAssertEqual(worker.finalCalls, 2)
+        XCTAssertEqual(pb.lastWrittenText, "恢復成功")
+        XCTAssertEqual(poster.commandVCount, 1)
+        XCTAssertEqual(poster.returnCount, 1)
+    }
+
+    // v1.2.4 regression: Electron/Chromium empty or placeholder-only AXTextArea composers
+    // (like Antigravity) returning stale `""`, placeholder, `0`, or empty range string MUST
+    // NOT trigger false "原輸入框沒有收到文字。" warnings, while real non-empty drafts and
+    // native single-line fields remain strictly protected against mis-send!
+    func testV124_EmptyAndPlaceholderElectronTextAreaCompatibilityAndDiagnostics() async {
+        final class MemoryDiagnostics: FocusDiagnosticsLogging, @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [FocusDiagnosticEvent] = []
+            func record(_ event: FocusDiagnosticEvent) { lock.withLock { events.append(event) } }
+            func snapshot() -> [FocusDiagnosticEvent] { lock.withLock { events } }
+        }
+
+        // (a) Empty Electron AXTextArea with stale `""`, `charCount == 0`, `range == ""`, `(0,0)`
+        do {
+            let snap = TargetSnapshot(
+                pid: 1326, bundleID: "com.google.antigravity",
+                windowIdentity: AnyHashable("w1"), elementIdentity: AnyHashable("e1"),
+                role: "AXTextArea", initialSelection: UTF16Range(location: 0, length: 0),
+                providedSelectionAtStart: true, initialValue: "", initialCharacterCount: 0
+            )
+            let prober = FakeTargetProber()
+            prober.defaultFocus = .same(selection: snap.initialSelection)
+            prober.readbackHandler = { _, _, _ in
+                TargetReadbackSample(
+                    checkState: .same(selection: snap.initialSelection),
+                    selection: snap.initialSelection,
+                    stringAtExpectedRange: "",
+                    fullValue: "",
+                    characterCount: 0
+                )
+            }
+            let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "test"))
+            let poster = FakeEventPoster()
+            let diag = MemoryDiagnostics()
+            let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: ManualClock(), diagnostics: diag)
+            let outcome = await injector.deliver(text: "幫我檢查一下是不是已經發佈了。", to: snap, submitReturn: true, isCancelled: { false })
+            XCTAssertEqual(outcome, .insertedAndSubmitted)
+            XCTAssertEqual(poster.returnCount, 1)
+        }
+
+        // (b) Placeholder-only Electron AXTextArea reporting unchanged placeholder string
+        do {
+            let placeholder = "Ask anything, @ to mention, / for actions"
+            let snap = TargetSnapshot(
+                pid: 1326, bundleID: "com.google.antigravity",
+                windowIdentity: AnyHashable("w1"), elementIdentity: AnyHashable("e1"),
+                role: "AXTextArea", initialSelection: UTF16Range(location: 0, length: 0),
+                providedSelectionAtStart: true, initialValue: placeholder,
+                initialCharacterCount: placeholder.utf16.count,
+                initialValueMatchesPlaceholder: true
+            )
+            let prober = FakeTargetProber()
+            prober.defaultFocus = .same(selection: snap.initialSelection)
+            prober.readbackHandler = { _, _, _ in
+                TargetReadbackSample(
+                    checkState: .same(selection: snap.initialSelection),
+                    selection: snap.initialSelection,
+                    stringAtExpectedRange: "",
+                    fullValue: placeholder,
+                    characterCount: placeholder.utf16.count
+                )
+            }
+            let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "test"))
+            let poster = FakeEventPoster()
+            let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: ManualClock(), diagnostics: MemoryDiagnostics())
+            let outcome = await injector.deliver(text: "正式發佈出去", to: snap, submitReturn: true, isCancelled: { false })
+            XCTAssertEqual(outcome, .insertedAndSubmitted)
+            XCTAssertEqual(poster.returnCount, 1)
+        }
+
+        // (c) Stale fullValue but positive forward cursor move -> confirmed
+        do {
+            let snap = TargetSnapshot(
+                pid: 1326, bundleID: "com.example.editor",
+                windowIdentity: AnyHashable("w1"), elementIdentity: AnyHashable("e1"),
+                role: "AXTextArea", initialSelection: UTF16Range(location: 2, length: 0),
+                providedSelectionAtStart: true, initialValue: "草稿"
+            )
+            let prober = FakeTargetProber()
+            prober.defaultFocus = .same(selection: snap.initialSelection)
+            prober.readbackHandler = { _, _, _ in
+                TargetReadbackSample(
+                    checkState: .same(selection: UTF16Range(location: 8, length: 0)),
+                    selection: UTF16Range(location: 8, length: 0),
+                    stringAtExpectedRange: nil,
+                    fullValue: "草稿"
+                )
+            }
+            let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "test"))
+            let poster = FakeEventPoster()
+            let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: ManualClock(), diagnostics: MemoryDiagnostics())
+            let outcome = await injector.deliver(text: "追加六個字元", to: snap, submitReturn: true, isCancelled: { false })
+            XCTAssertEqual(outcome, .insertedAndSubmitted)
+            XCTAssertEqual(poster.returnCount, 1)
+        }
+
+        // (d) Empty native single-line AXTextField unchanged -> still strictly rejects Return
+        do {
+            let snap = TargetSnapshot(
+                pid: 5555, bundleID: "com.apple.Safari",
+                windowIdentity: AnyHashable("w1"), elementIdentity: AnyHashable("e1"),
+                role: "AXTextField", initialSelection: UTF16Range(location: 0, length: 0),
+                providedSelectionAtStart: true, initialValue: "", initialCharacterCount: 0
+            )
+            let prober = FakeTargetProber()
+            prober.defaultFocus = .same(selection: snap.initialSelection)
+            prober.readbackHandler = { _, _, _ in
+                TargetReadbackSample(
+                    checkState: .same(selection: snap.initialSelection),
+                    selection: snap.initialSelection,
+                    stringAtExpectedRange: "",
+                    fullValue: "",
+                    characterCount: 0
+                )
+            }
+            let pb = FakePasteboardController(eligibility: .bypassToDirectTyping(reason: "test"))
+            let poster = FakeEventPoster()
+            let diag = MemoryDiagnostics()
+            let injector = TextInjector(prober: prober, pasteboard: pb, poster: poster, clock: ManualClock(), diagnostics: diag)
+            let secretText = "機密測試文字"
+            let outcome = await injector.deliver(text: secretText, to: snap, submitReturn: true, isCancelled: { false })
+            XCTAssertEqual(outcome, .textNotReceived(preservedText: secretText))
+            XCTAssertEqual(poster.returnCount, 0)
+
+            let events = diag.snapshot()
+            XCTAssertEqual(events.count, 1)
+            XCTAssertEqual(events[0].outcome, "post_paste_not_received")
+            let encoded = String(data: try! JSONEncoder().encode(events[0]), encoding: .utf8) ?? ""
+            XCTAssertFalse(encoded.contains(secretText), "Diagnostic log must NEVER contain user text")
+        }
+    }
 }

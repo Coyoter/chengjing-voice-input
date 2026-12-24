@@ -428,6 +428,11 @@ private final class ModernSpeechSession: @unchecked Sendable {
                 self.consumerTask?.cancel()
                 Task { await self.analyzer.cancelAndFinishNow() }
             },
+            onCancel: { [weak self] in
+                guard let self else { return }
+                self.consumerTask?.cancel()
+                Task { await self.analyzer.cancelAndFinishNow() }
+            },
             operation: {
                 try await self.analyzer.finalizeAndFinishThroughEndOfInput()
                 if let task = self.consumerTask {

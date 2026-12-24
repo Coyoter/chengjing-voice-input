@@ -128,6 +128,7 @@ public enum AsyncTimeout {
         clock: ClockProviding = SystemClock(),
         timeoutError: @escaping @Sendable () -> Error,
         onTimeout: @escaping @Sendable () -> Void = {},
+        onCancel: @escaping @Sendable () -> Void = {},
         operation: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         let state = ResumeState<Value>()
@@ -158,7 +159,7 @@ public enum AsyncTimeout {
                 state.attach(opTask: opTask, timerTask: timerTask)
             }
         } onCancel: {
-            state.complete(with: .failure(CancellationError()), cancelOp: true, onFinish: onTimeout)
+            state.complete(with: .failure(CancellationError()), cancelOp: true, onFinish: onCancel)
         }
     }
 
@@ -169,6 +170,7 @@ public enum AsyncTimeout {
         clock: ClockProviding = SystemClock(),
         timeoutFallback: @escaping @Sendable () -> Value,
         onTimeout: @escaping @Sendable () -> Void = {},
+        onCancel: @escaping @Sendable () -> Void = {},
         operation: @escaping @Sendable () async -> Value
     ) async -> Value {
         do {
@@ -177,6 +179,7 @@ public enum AsyncTimeout {
                 clock: clock,
                 timeoutError: { InternalTimeoutError() },
                 onTimeout: onTimeout,
+                onCancel: onCancel,
                 operation: {
                     await operation()
                 }

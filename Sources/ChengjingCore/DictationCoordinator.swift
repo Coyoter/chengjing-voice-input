@@ -404,6 +404,10 @@ public final class DictationCoordinator {
                     nanoWorker.invalidateActiveSession()
                     Task { await appleSpeech.cancel() }
                 },
+                onCancel: { [nanoWorker, appleSpeech] in
+                    nanoWorker.invalidateActiveSession()
+                    Task { await appleSpeech.cancel() }
+                },
                 operation: { [weak self] in
                     guard let self else { throw CancellationError() }
                     switch settings.recognizer {
@@ -609,12 +613,35 @@ public final class DictationCoordinator {
                       let langCode = settings.locale.localWorkerLanguageCode(for: settings.recognizer) else {
                     throw NanoWorkerError.inferenceFailed("empty_audio")
                 }
-                let response = try await nanoWorker.transcribe(
-                    kind: .final,
-                    languageCode: langCode,
-                    samples: samples,
-                    timeoutSeconds: Self.cohereFinalTimeoutSeconds
-                )
+                let response: NanoWorkerResponse
+                do {
+                    response = try await nanoWorker.transcribe(
+                        kind: .final,
+                        languageCode: langCode,
+                        samples: samples,
+                        timeoutSeconds: Self.cohereFinalTimeoutSeconds
+                    )
+                } catch NanoWorkerError.processCrashed {
+                    // Recover once if a mid-dictation preview timeout or transient crash ended the worker.
+                    guard isStillActive(roundID: roundID, expectedPhase: .finishing),
+                          let activeStore = store(for: settings.recognizer) else {
+                        throw NanoWorkerError.processCrashed
+                    }
+                    _ = try await nanoWorker.prepareSession(
+                        modelURL: activeStore.installedModelURL,
+                        languageCode: langCode,
+                        timeoutSeconds: Self.preparingTimeoutSeconds
+                    )
+                    guard isStillActive(roundID: roundID, expectedPhase: .finishing) else {
+                        throw NanoWorkerError.cancelled
+                    }
+                    response = try await nanoWorker.transcribe(
+                        kind: .final,
+                        languageCode: langCode,
+                        samples: samples,
+                        timeoutSeconds: Self.cohereFinalTimeoutSeconds
+                    )
+                }
                 guard isStillActive(roundID: roundID, expectedPhase: .finishing) else { return }
                 if response.status == .truncated {
                     throw NanoWorkerError.outputTruncated
@@ -897,6 +924,9 @@ public final class DictationCoordinator {
                 .partialOrUnconfirmed(preservedText: text)
             },
             onTimeout: {
+                cancelToken.set(true)
+            },
+            onCancel: {
                 cancelToken.set(true)
             },
             operation: { [textInjector] in

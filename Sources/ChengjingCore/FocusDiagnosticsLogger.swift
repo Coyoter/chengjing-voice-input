@@ -36,6 +36,17 @@ public struct FocusDiagnosticEvent: Codable, Equatable, Sendable {
     public let selectionLocation: Int?
     public let selectionLength: Int?
     public let userInterruptReason: String?
+    public let hasInitialValue: Bool?
+    public let initialValueLength: Int?
+    public let initialValueMatchesPlaceholder: Bool?
+    public let hasAfterValue: Bool?
+    public let afterValueLength: Int?
+    public let initialCharacterCount: Int?
+    public let afterCharacterCount: Int?
+    public let hasRangeString: Bool?
+    public let rangeStringLength: Int?
+    public let afterSelectionLocation: Int?
+    public let afterSelectionLength: Int?
 
     public init(
         timestamp: String = FocusDiagnosticsLogger.iso8601Now(),
@@ -60,7 +71,18 @@ public struct FocusDiagnosticEvent: Codable, Equatable, Sendable {
         hasSelection: Bool? = nil,
         selectionLocation: Int? = nil,
         selectionLength: Int? = nil,
-        userInterruptReason: String? = nil
+        userInterruptReason: String? = nil,
+        hasInitialValue: Bool? = nil,
+        initialValueLength: Int? = nil,
+        initialValueMatchesPlaceholder: Bool? = nil,
+        hasAfterValue: Bool? = nil,
+        afterValueLength: Int? = nil,
+        initialCharacterCount: Int? = nil,
+        afterCharacterCount: Int? = nil,
+        hasRangeString: Bool? = nil,
+        rangeStringLength: Int? = nil,
+        afterSelectionLocation: Int? = nil,
+        afterSelectionLength: Int? = nil
     ) {
         self.timestamp = timestamp
         self.phase = phase
@@ -85,6 +107,17 @@ public struct FocusDiagnosticEvent: Codable, Equatable, Sendable {
         self.selectionLocation = selectionLocation
         self.selectionLength = selectionLength
         self.userInterruptReason = userInterruptReason
+        self.hasInitialValue = hasInitialValue
+        self.initialValueLength = initialValueLength
+        self.initialValueMatchesPlaceholder = initialValueMatchesPlaceholder
+        self.hasAfterValue = hasAfterValue
+        self.afterValueLength = afterValueLength
+        self.initialCharacterCount = initialCharacterCount
+        self.afterCharacterCount = afterCharacterCount
+        self.hasRangeString = hasRangeString
+        self.rangeStringLength = rangeStringLength
+        self.afterSelectionLocation = afterSelectionLocation
+        self.afterSelectionLength = afterSelectionLength
     }
 }
 

@@ -42,6 +42,7 @@ public struct TargetSnapshot: @unchecked Sendable {
     public let initialValue: String?
     public let initialSelectedText: String?
     public let initialCharacterCount: Int?
+    public let initialValueMatchesPlaceholder: Bool
     /// Live AXUIElement handle when captured from real macOS Accessibility.
     public let axWindow: AXUIElement?
     public let axElement: AXUIElement?
@@ -58,6 +59,7 @@ public struct TargetSnapshot: @unchecked Sendable {
         initialValue: String?,
         initialSelectedText: String? = nil,
         initialCharacterCount: Int? = nil,
+        initialValueMatchesPlaceholder: Bool = false,
         axWindow: AXUIElement? = nil,
         axElement: AXUIElement? = nil
     ) {
@@ -72,6 +74,7 @@ public struct TargetSnapshot: @unchecked Sendable {
         self.initialValue = initialValue
         self.initialSelectedText = initialSelectedText
         self.initialCharacterCount = initialCharacterCount
+        self.initialValueMatchesPlaceholder = initialValueMatchesPlaceholder
         self.axWindow = axWindow
         self.axElement = axElement
     }
@@ -1532,6 +1535,11 @@ public final class SystemTargetProber: TargetProbing, @unchecked Sendable {
         }
 
         let initialValue = backend.readBoundedValue(of: element, maxUTF16Units: Self.maxReadbackUTF16Units)
+        let placeholderValue = initialValue.flatMap { val -> String? in
+            guard !val.isEmpty else { return nil }
+            return backend.readStringAttribute(kAXPlaceholderValueAttribute as String, of: element).value
+        }
+        let initialValueMatchesPlaceholder = (initialValue != nil && placeholderValue != nil && initialValue == placeholderValue)
         let selectedText = backend.readStringAttribute(kAXSelectedTextAttribute as String, of: element).value
         let initialCharCount = backend.readCharacterCount(of: element)
         let effectiveWindow = focusedWindow ?? capturedWindow ?? appHandle
@@ -1549,6 +1557,7 @@ public final class SystemTargetProber: TargetProbing, @unchecked Sendable {
             initialValue: initialValue,
             initialSelectedText: selectedText,
             initialCharacterCount: initialCharCount,
+            initialValueMatchesPlaceholder: initialValueMatchesPlaceholder,
             axWindow: effectiveWindow.rawElement,
             axElement: element.rawElement
         )

@@ -1,5 +1,16 @@
 # 變更紀錄（Changelog）
 
+## v1.2.4（Build 12）— 2026-12-24
+
+### 緊急修復 v1.2.3 兩個回歸錯誤（長句中斷與 Electron 誤報未收到文字）
+- **修復講稍長時跳出「沒有聽到完整語音，請再試一次。」**：`v1.2.3` 新增的 `AsyncTimeout.run` 誤將 `onCancel` 接向 `onTimeout`，導致使用者講話超過約 0.5 秒（預覽解碼進行中）並按 `Enter`／雙擊 `⌘` 結束時，取消預覽任務反而提前終止了活著的 `ChengjingNanoWorker`，使隨後的最終辨識立即拋出 `processCrashed`。現將 `onCancel` 與 `onTimeout` 完全分離：取消預覽不再誤殺暖機中的推論程序（僅於真正逾時或取消最終辨識時中止）；另外若真實發生預覽逾時或暫時崩潰，最終辨識前會自動重建一次推論程序並以已錄音訊重試，避免整段語音白說。
+- **修復 Antigravity／Electron 空白輸入框誤報「原輸入框沒有收到文字。」**：`v1.2.3` 的貼上後驗證對 `AXValue` 為空字串、等於提示佔位文字（`AXPlaceholderValue`）、`AXNumberOfCharacters` 為 `0` 或 `AXStringForRange` 回傳空字串的 Electron／Chromium `AXTextArea` 過於嚴格，即使文字已貼上仍誤判失敗並擋下 `Enter`。現調整為：
+  1. 優先檢查所有正向證據（`AXValue` 變化／包含文字、字數變動、範圍文字相符或游標往前位移）。
+  2. 針對非單行的空白／僅顯示佔位文字輸入框（或完全不可讀回的控制項），焦點未變時視為相容通過，不再誤擋。
+  3. 完整保留防誤送保護：當存在非空非佔位草稿、字數 `> 0`、游標位置 `> 0` 或為原生單行欄位（`AXTextField`／`AXSearchField`／`AXComboBox`）且所有讀數都完全沒動時，依然拒按 `Enter` 並保留文字。
+  4. 新增不含任何使用者文字的貼上驗證診斷事件（僅記錄布林值、字元長度、游標數字與判定結果），方便未來排查跨 App 相容性。
+- 新增 3 項回歸測試（`testV124_CancelInFlightPreviewDoesNotKillWorkerAndLongFinalSucceeds`、`testV124_CoordinatorRecoversOnceIfFinalHitsProcessCrashed`、`testV124_EmptyAndPlaceholderElectronTextAreaCompatibilityAndDiagnostics`），全部 77 / 77 測試通過。
+
 ## v1.2.3（Build 11）— 2026-12-23
 
 ### 深度穩定性修復（P0 / P1 / P2）與待機 0% CPU 最佳化

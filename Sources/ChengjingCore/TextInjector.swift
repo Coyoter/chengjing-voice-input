@@ -421,6 +421,7 @@ public final class TextInjector: @unchecked Sendable {
     private let pasteboard: PasteboardControlling
     private let poster: EventPosting
     private let clock: ClockProviding
+    private let diagnostics: FocusDiagnosticsLogging
 
     private let restoreLock = NSLock()
     private var nextClipboardGeneration: UInt64 = 0
@@ -430,12 +431,14 @@ public final class TextInjector: @unchecked Sendable {
         prober: TargetProbing,
         pasteboard: PasteboardControlling,
         poster: EventPosting,
-        clock: ClockProviding = SystemClock()
+        clock: ClockProviding = SystemClock(),
+        diagnostics: FocusDiagnosticsLogging = FocusDiagnosticsLogger.shared
     ) {
         self.prober = prober
         self.pasteboard = pasteboard
         self.poster = poster
         self.clock = clock
+        self.diagnostics = diagnostics
     }
 
     /// Immediately restores any still-owned temporary clipboard snapshot (e.g. on app quit, Spec §09).
@@ -724,6 +727,9 @@ public final class TextInjector: @unchecked Sendable {
             return .partialOrUnconfirmed(preservedText: text)
         }
 
+        var lastSample = firstSample
+        var pollAttempts = 1
+        let verifyStartMono = clock.monotonicSeconds()
         var verdict = evaluatePostPasteEvidence(text: text, snapshot: snapshot, sample: firstSample)
         if verdict != .confirmed {
             // Poll briefly in case an Electron/Web editor applies large pastes asynchronously.
@@ -745,11 +751,23 @@ public final class TextInjector: @unchecked Sendable {
                 case .temporarilyUnreadable:
                     return .partialOrUnconfirmed(preservedText: text)
                 }
+                lastSample = sample
+                pollAttempts += 1
                 verdict = evaluatePostPasteEvidence(text: text, snapshot: snapshot, sample: sample)
                 if verdict == .confirmed {
                     break
                 }
             }
+        }
+
+        if verdict != .confirmed || pollAttempts > 1 {
+            recordPostPasteDiagnostic(
+                snapshot: snapshot,
+                sample: lastSample,
+                verdict: verdict,
+                attempts: pollAttempts,
+                startMono: verifyStartMono
+            )
         }
 
         switch verdict {
@@ -773,87 +791,135 @@ public final class TextInjector: @unchecked Sendable {
         case ambiguous
     }
 
-    /// Balances strict anti-mis-send protection with Electron/Chromium/Slack/LINE/ChatGPT compatibility:
-    /// - When value or character count is observable and strictly unchanged -> `definitelyNotReceived` (NO Return).
-    /// - When text changed and matches inserted text / replacement / cursor advance -> `confirmed`.
-    /// - When target exposes a live non-zero cursor (or native single-line field) and cursor never moved -> `definitelyNotReceived`.
-    /// - When target is a truly opaque custom web editor (`AXValue == nil`, `charCount == nil`, no range string) -> `confirmed` on identical focus.
+    /// Balances strict anti-mis-send protection with Electron/Chromium/Antigravity/Slack/LINE/ChatGPT compatibility:
+    /// - Positive evidence across ANY observable signal (full value, range string, character count, or forward cursor move) -> `confirmed`.
+    /// - When nothing changed and there IS an existing non-empty non-placeholder draft (`AXValue`, `charCount > 0`, or cursor `location > 0`)
+    ///   or a native single-line field -> `definitelyNotReceived` (NO Return, prevents mis-sending an incomplete draft).
+    /// - When an Electron/Chromium/Web `AXTextArea`/`AXWebArea` composer was empty (or only showed placeholder text) and reports
+    ///   stale `""` / placeholder / `0` / empty range string -> `confirmed` on identical focus (no false warnings, no draft at risk).
     private func evaluatePostPasteEvidence(
         text: String,
         snapshot: TargetSnapshot,
         sample: TargetReadbackSample
     ) -> PostPasteVerdict {
-        // 1. Check strict sample classification first when observable text exists.
+        let insertedNorm = Self.normalizeWebValue(text)
+
+        // 1. Check ALL positive evidence first across every observable attribute.
         if snapshot.initialValue != nil && sample.fullValue != nil {
             let cls = classifySample(sample, insertedText: text, snapshot: snapshot)
-            switch cls {
-            case .present:
+            if cls == .present {
                 return .confirmed
-            case .stillOriginal:
-                return .definitelyNotReceived
-            case .unknown:
-                // Some rich editors normalize/auto-link pasted text so exact diff fails even though paste succeeded.
-                let insertedNorm = Self.normalizeWebValue(text)
-                let currNorm = Self.normalizeWebValue(sample.fullValue ?? "")
-                if let rangeText = sample.stringAtExpectedRange,
-                   !insertedNorm.isEmpty,
-                   Self.normalizeWebValue(rangeText).contains(insertedNorm) {
-                    return .confirmed
-                }
-                if !insertedNorm.isEmpty && currNorm.contains(insertedNorm) {
-                    return .confirmed
-                }
-                if let initSel = snapshot.initialSelection,
-                   let currSel = sample.selection,
-                   currSel.location > initSel.location {
-                    return .confirmed
-                }
-                return .ambiguous
+            }
+            let currNorm = Self.normalizeWebValue(sample.fullValue ?? "")
+            let origNorm = Self.normalizeWebValue(snapshot.initialValue ?? "")
+            if !insertedNorm.isEmpty && currNorm != origNorm && currNorm.contains(insertedNorm) {
+                return .confirmed
+            }
+            if (origNorm.isEmpty || snapshot.initialValueMatchesPlaceholder) && !currNorm.isEmpty && currNorm != origNorm {
+                return .confirmed
             }
         }
 
-        // 2. Document > 16 KB (value skipped for bounds safety): use kAXNumberOfCharactersAttribute integer delta!
         if let initCount = snapshot.initialCharacterCount,
-           let currCount = sample.characterCount {
-            if currCount == initCount {
-                if let initSel = snapshot.initialSelection,
-                   initSel.length > 0,
-                   snapshot.initialSelectedText == text {
-                    return .confirmed
-                }
-                return .definitelyNotReceived
-            }
+           let currCount = sample.characterCount,
+           currCount != initCount {
             return .confirmed
         }
 
-        // 3. Value not observable, check parameterized range readback if supported.
-        if let rangeText = sample.stringAtExpectedRange {
+        if let rangeText = sample.stringAtExpectedRange, !insertedNorm.isEmpty {
             let normRange = Self.normalizeWebValue(rangeText)
-            let normText = Self.normalizeWebValue(text)
-            if !normText.isEmpty && normRange == normText {
+            if normRange == insertedNorm || normRange.contains(insertedNorm) {
                 return .confirmed
-            }
-            if !normText.isEmpty && normRange.isEmpty {
-                return .definitelyNotReceived
             }
         }
 
-        // 4. Value not observable, check cursor range displacement when target exposes selection.
-        if let initSel = snapshot.initialSelection, let currSel = sample.selection {
-            if currSel.location != initSel.location || currSel.length != initSel.length {
-                return .confirmed
-            }
-            let isNativeSingleLine = (snapshot.role == "AXTextField" || snapshot.role == "AXSearchField" || snapshot.role == "AXComboBox")
-            let hasProvenLiveCursor = initSel.location > 0 || isNativeSingleLine
-            if hasProvenLiveCursor && !text.isEmpty && snapshot.initialSelectedText != text {
-                return .definitelyNotReceived
-            }
-            // Custom web/Electron editors reporting dummy (0,0) with nil AXValue remain compatible.
+        if let initSel = snapshot.initialSelection,
+           let currSel = sample.selection,
+           currSel.location > initSel.location {
             return .confirmed
         }
 
-        // 5. Completely opaque editor (no AXValue, no characterCount, no range) -> preserve compatibility on strictly unchanged focus.
+        // 2. If observable full value DID change to something unrecognized, stay cautious.
+        if let origRaw = snapshot.initialValue,
+           let currRaw = sample.fullValue,
+           Self.normalizeWebValue(origRaw) != Self.normalizeWebValue(currRaw) {
+            return .ambiguous
+        }
+
+        // 2b. If zero post-paste attributes were readable at all (e.g. opaque handle with no
+        //     value, count, range, or selection), stay compatible on strictly identical focus.
+        let hasAnyPostPasteObservation = (sample.fullValue != nil) ||
+            (sample.characterCount != nil) ||
+            (sample.stringAtExpectedRange != nil) ||
+            (sample.selection != nil)
+        guard hasAnyPostPasteObservation else {
+            return .confirmed
+        }
+
+        // 3. Nothing changed yet: only treat unchanged state as `definitelyNotReceived` when either
+        //    (a) a real non-empty non-placeholder draft/document/cursor could be mis-sent, OR
+        //    (b) the target is a native single-line field whose AX state updates reliably.
+        let isNativeSingleLine = (snapshot.role == "AXTextField" || snapshot.role == "AXSearchField" || snapshot.role == "AXComboBox")
+        let origNorm = snapshot.initialValue.map(Self.normalizeWebValue)
+        let hasNonEmptyObservableDraft: Bool = {
+            if let origNorm, !origNorm.isEmpty, !snapshot.initialValueMatchesPlaceholder {
+                return true
+            }
+            if let initCount = snapshot.initialCharacterCount, initCount > 0, !snapshot.initialValueMatchesPlaceholder {
+                return true
+            }
+            if let initSel = snapshot.initialSelection, initSel.location > 0 {
+                return true
+            }
+            return false
+        }()
+
+        if (hasNonEmptyObservableDraft || isNativeSingleLine) && !text.isEmpty && snapshot.initialSelectedText != text {
+            return .definitelyNotReceived
+        }
+
+        // 4. Empty or placeholder-only Chromium/Electron/Web editor (or completely opaque editor)
+        //    with strictly identical focus -> confirmed (avoids false "原輸入框沒有收到文字" warnings).
         return .confirmed
+    }
+
+    private func recordPostPasteDiagnostic(
+        snapshot: TargetSnapshot,
+        sample: TargetReadbackSample,
+        verdict: PostPasteVerdict,
+        attempts: Int,
+        startMono: TimeInterval
+    ) {
+        let outcomeTag: String
+        switch verdict {
+        case .confirmed: outcomeTag = "post_paste_confirmed"
+        case .definitelyNotReceived: outcomeTag = "post_paste_not_received"
+        case .ambiguous: outcomeTag = "post_paste_ambiguous"
+        }
+        let elapsedMs = max(0, Int(((clock.monotonicSeconds() - startMono) * 1000.0).rounded()))
+        diagnostics.record(FocusDiagnosticEvent(
+            phase: .beforeSubmit,
+            bundleID: snapshot.bundleID,
+            pid: snapshot.pid,
+            outcome: outcomeTag,
+            attempts: attempts,
+            elapsedMs: elapsedMs,
+            role: snapshot.role,
+            hasSelection: snapshot.initialSelection != nil,
+            selectionLocation: snapshot.initialSelection?.location,
+            selectionLength: snapshot.initialSelection?.length,
+            hasInitialValue: snapshot.initialValue != nil,
+            initialValueLength: snapshot.initialValue?.utf16.count,
+            initialValueMatchesPlaceholder: snapshot.initialValueMatchesPlaceholder,
+            hasAfterValue: sample.fullValue != nil,
+            afterValueLength: sample.fullValue?.utf16.count,
+            initialCharacterCount: snapshot.initialCharacterCount,
+            afterCharacterCount: sample.characterCount,
+            hasRangeString: sample.stringAtExpectedRange != nil,
+            rangeStringLength: sample.stringAtExpectedRange?.utf16.count,
+            afterSelectionLocation: sample.selection?.location,
+            afterSelectionLength: sample.selection?.length
+        ))
     }
 
     private func mapFocusFailure(_ state: TargetCheckState, text: String) -> InsertionOutcome {

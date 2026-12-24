@@ -466,6 +466,9 @@ public actor NanoWorkerClient: NanoWorkerManaging {
                 onTimeout: {
                     transport.requestCancelAndTerminate()
                 },
+                onCancel: {
+                    transport.requestCancelAndTerminate()
+                },
                 operation: { [ioQueue] in
                     try await Self.readHandshake(queue: ioQueue, transport: transport)
                 }
@@ -516,6 +519,13 @@ public actor NanoWorkerClient: NanoWorkerManaging {
                     // Always wake & tear down a hung worker so ioQueue unblocks immediately
                     // while leaving any newer generation completely untouched.
                     transport.requestCancelAndTerminate()
+                },
+                onCancel: {
+                    // NEVER kill the warm worker when a `.preview` request is cancelled upon Enter/finish;
+                    // let ioQueue drain the preview frame cleanly so `.final` reuses the live worker!
+                    if shouldTerminateOnCancel {
+                        transport.requestCancelAndTerminate()
+                    }
                 },
                 operation: { [ioQueue] in
                     try await Self.exchangeFrame(
